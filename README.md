@@ -1,17 +1,18 @@
 # everything
 
 A monorepo build tool in the spirit of Bazel, with the parts most repos
-use: every target and its dependencies as one graph you can query, and
-(next) running actions against a remote cache and executor over Bazel's
-Remote Execution API. Build files are HCL, read as data. There's no
+use: every target and its dependencies as one graph you can query,
+builds and tests cached by their inputs, and (next) a remote cache and
+executor over Bazel's Remote Execution API. Build files are HCL, read as data. There's no
 Starlark and no user code at load time.
 
 It works the same for one repo or several: a workspace is a main repo
 plus any others it names, each with its own labels.
 
-Today it loads build files, checks the graph, answers queries and
-writes the build files for Go code (`everything gen`). It doesn't build
-anything yet.
+Today it loads build files, checks the graph, answers queries, writes
+the build files for Go code (`everything gen`), and builds and tests
+on this machine with a local cache. Remote caching and execution come
+next.
 
 ## Install
 
@@ -114,6 +115,11 @@ file another target in the package makes refers to that target, and
 anything else has to be a file in the package. `deps` are targets this
 one needs, `tools` are targets whose outs run during `cmd`.
 
+The Go kinds have a `cmd` of their own, run with `go` from `PATH`:
+`go_library` runs `go build .`, `go_binary` runs `go build -trimpath
+-o "$OUT" .` with `outs` defaulting to its name, and `go_test` runs `go
+test .`. A target or a `rule` block can set another.
+
 Expressions can use `local.*`, `name` (the target's), `package`,
 `repo`, `glob(include, exclude...)` and `concat`, `distinct`, `format`,
 `join`, `length`, `lower`, `replace`, `sort`, `split` and `upper`.
@@ -176,6 +182,53 @@ everything gen -check        # change nothing, exit 1 if anything is stale (for 
 It prints each file it writes, then loads the workspace and reports any
 error, like any other command.
 
+## Building
+
+```
+everything build //...          # every target's action
+everything build -k //app:server
+everything test //...           # build, then run the tests
+```
+
+Each target with a `cmd` is one action: `sh -c cmd` in its package's
+directory of a fresh sandbox holding only its inputs, so a file it
+doesn't declare isn't there. The inputs are its `srcs`, and the files
+its `srcs`, `deps` and `tools` provide: a target with `outs` provides
+those (built first), and through `deps` what they're made from too, so
+a test can depend on the binary it tests and get its sources. One
+without `outs` provides its own `srcs` and what its `srcs` and `deps`
+provide. Another repo's files sit under
+`external/<repo>/`, the main repo's at the top, so a path in a `cmd`
+is the same as in the source tree.
+
+The `cmd` gets these variables, paths relative to its directory:
+
+```
+SRCS   its srcs' files, space-separated
+OUTS   its outs
+OUT    its out, when it has one
+TMPDIR a directory of its own
+```
+
+plus its `env`, `PATH`, and `HOME`, `USER`, `LANG`, `GOCACHE`,
+`GOMODCACHE`, `GOPATH`, `GOPROXY` and the like from the environment.
+
+An action's key is its REAPI action digest: the input files' contents,
+the command, its directory, `env` and `PATH`. A result with that key in
+the cache is used instead of running it; the cache is
+`$EVERYTHING_CACHE`, else `everything` in the user cache directory,
+shared by every workspace. A failed action isn't cached. The roots'
+`outs` are copied to `.everything/out/` in the workspace, laid out like
+the sandbox, and printed; `.everything` ignores itself in Git.
+
+`build` leaves tests alone. `test` runs the ones among the patterns'
+targets and prints `PASS` or `FAIL` for each; a passed test stays
+passed until its inputs change. After a failed action, actions not
+started yet stop, unless `-k`; tests failing never stop the rest. `-j
+n` runs `n` actions at once, one per CPU by default. Both exit 1 when
+anything failed. `everything clean` removes `.everything`, and `clean
+-cache` the cache too.
+
 ## Labels and patterns
 
 ```
@@ -201,6 +254,9 @@ everything rdeps   [-o label|kind|json] [-depth n] patterns
 everything path    from to
 everything graph   [-o dot|json] [patterns]
 everything gen     [-check] [dirs]
+everything build   [-j n] [-k] patterns
+everything test    [-j n] [-k] patterns
+everything clean   [-cache]
 ```
 
 `deps` lists what the targets need, directly or not; `rdeps` what needs
@@ -221,7 +277,7 @@ it's the nearest `everything.hcl` at or above the working directory.
 ## Development
 
 ```
-make check    # gofmt, vet, race tests, cross builds, the example
+make check    # gofmt, vet, race tests, cross builds, the examples
 make dist     # dist/everything-<os>-<arch> and checksums.txt
 ```
 

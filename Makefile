@@ -15,7 +15,7 @@ help:
 		'  vet       run go vet' \
 		'  cross     compile for each of PLATFORMS, without cgo' \
 		'  dist      build everything for each of PLATFORMS into dist/, with checksums.txt' \
-		'  examples  load examples/ and print its targets' \
+		'  examples  load examples/, query them and test examples/go' \
 		'  check     gofmt, vet, test, cross and examples' \
 		'  clean     remove bin/, build/ and dist/'
 
@@ -52,6 +52,7 @@ examples: build
 	bin/everything -w examples/monorepo path //app:server @shared//proto:api
 	bin/everything -w examples/go gen -check
 	bin/everything -w examples/go deps //cmd/hello
+	EVERYTHING_CACHE=$(CURDIR)/build/cache bin/everything -w examples/go test //...
 
 check:
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo 'gofmt needed'; exit 1; }

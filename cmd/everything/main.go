@@ -34,12 +34,19 @@ Commands:
   path      print the shortest dependency chain from one target to another
   graph     print the patterns' targets and everything they depend on
   gen       write BUILD.hcl targets for the Go packages in the workspace
+  build     run the actions the patterns' targets need, from the cache when it can
+  test      build, then run the patterns' tests
+  clean     remove the workspace's .everything (and with -cache, the cache)
   version   print the version
 
 Patterns:
   //pkg:name      one target          @repo//pkg:name  one in another repo
   //pkg:all       a package's targets //pkg/...        and every package below
   :name, sub/...  relative to the package the working directory is in
+
+Environment:
+  EVERYTHING_CACHE   the cache of blobs and action results (default the
+                     user cache directory's everything)
 
 Flags:
   -w dir   the workspace (default $EVERYTHING_WORKSPACE, else the nearest
@@ -101,6 +108,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return a.graph(rest)
 	case "gen":
 		return a.gen(rest)
+	case "build":
+		return a.build(rest, false)
+	case "test":
+		return a.build(rest, true)
+	case "clean":
+		return a.clean(rest)
 	case "version":
 		fmt.Fprintln(stdout, "everything", version)
 		return 0

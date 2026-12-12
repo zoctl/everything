@@ -1,0 +1,235 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/zoctl/everything/internal/cas"
+	exec "github.com/zoctl/everything/internal/run"
+)
+
+// stateDir is the workspace's own directory for what builds leave.
+const stateDir = ".everything"
+
+// cacheDir is $EVERYTHING_CACHE, else everything in the user cache
+// directory: one cache for every workspace, so repos shared between
+// them build once.
+func cacheDir() (string, error) {
+	if d := os.Getenv("EVERYTHING_CACHE"); d != "" {
+		return filepath.Abs(d)
+	}
+	d, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(d, "everything"), nil
+}
+
+// tally counts how actions and tests ended.
+type tally struct {
+	ran, cached, failed, skipped     int
+	passed, tfailed, tskipped, total int
+}
+
+func (a *app) build(args []string, test bool) int {
+	name, help := "build", `Runs the actions the patterns' targets need: each target with a cmd,
+from the cache when its inputs, command and env haven't changed. Tests
+don't run. The targets' outs go under the workspace's .everything/out,
+and their paths are printed.`
+	if test {
+		name, help = "test", `Builds what the patterns' targets need, then runs the tests among them.
+A test passes when its cmd exits 0; one that passed stays passed until
+its inputs change.`
+	}
+	fs := a.flags(name, "[-j n] [-k] patterns", help)
+	jobs := fs.Int("j", 0, "actions at once (default one per CPU)")
+	keep := fs.Bool("k", false, "keep going after a failed action, running what doesn't need it")
+	pats, err := parse(fs, args)
+	if err != nil {
+		return flagExit(err)
+	}
+	if len(pats) == 0 {
+		fs.Usage()
+		return 2
+	}
+	w, g, ok := a.load()
+	if !ok {
+		return 1
+	}
+	roots, err := a.resolve(w, g, pats)
+	if err != nil {
+		return a.fail(err)
+	}
+	dir, err := cacheDir()
+	if err != nil {
+		return a.fail(err)
+	}
+	store, err := cas.Open(dir)
+	if err != nil {
+		return a.fail(err)
+	}
+	state := filepath.Join(w.Root, stateDir)
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		return a.fail(err)
+	}
+	// Nothing in it belongs in version control.
+	if err := os.WriteFile(filepath.Join(state, ".gitignore"), []byte("*\n"), 0o644); err != nil {
+		return a.fail(err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var n tally
+	outs, err := exec.Run(ctx, w, g, roots, exec.Options{
+		Store:     store,
+		Out:       filepath.Join(state, "out"),
+		Jobs:      *jobs,
+		KeepGoing: *keep,
+		Test:      test,
+		Report:    func(ev exec.Event) { a.report(&n, ev) },
+	})
+	if err != nil {
+		return a.fail(err)
+	}
+	cwd, err := filepath.EvalSymlinks(a.cwd)
+	if err != nil {
+		cwd = a.cwd
+	}
+	for _, o := range outs {
+		// Relative when under the working directory, else absolute.
+		if r, err := filepath.Rel(cwd, o); err == nil && !strings.HasPrefix(r, "..") {
+			o = r
+		}
+		fmt.Fprintln(a.stdout, o)
+	}
+	fmt.Fprintln(a.stderr, n.summary(test))
+	if n.failed+n.skipped+n.tfailed+n.tskipped > 0 {
+		return 1
+	}
+	return 0
+}
+
+// report prints how an action ended: tests on stdout, a build action on
+// stderr when it ran or failed.
+func (a *app) report(n *tally, ev exec.Event) {
+	if ev.Test {
+		n.total++
+		word := "PASS"
+		switch ev.Status {
+		case exec.Ran, exec.Cached:
+			n.passed++
+		case exec.Failed:
+			n.tfailed++
+			word = "FAIL"
+		case exec.Skipped:
+			n.tskipped++
+			word = "SKIP"
+		}
+		fmt.Fprintf(a.stdout, "%-6s %s%s\n", word, ev.Label, a.detail(ev))
+		a.output(a.stdout, ev)
+		return
+	}
+	switch ev.Status {
+	case exec.Ran:
+		n.ran++
+		fmt.Fprintf(a.stderr, "%-6s %s%s\n", "built", ev.Label, a.detail(ev))
+	case exec.Cached:
+		n.cached++
+	case exec.Failed:
+		n.failed++
+		fmt.Fprintf(a.stderr, "%-6s %s%s\n", "FAILED", ev.Label, a.detail(ev))
+		a.output(a.stderr, ev)
+	case exec.Skipped:
+		n.skipped++
+	}
+}
+
+func (a *app) detail(ev exec.Event) string {
+	switch {
+	case ev.Status == exec.Cached:
+		return " (cached)"
+	case ev.Status == exec.Skipped:
+		return " (not run: what it needs failed)"
+	case ev.Err != nil:
+		return fmt.Sprintf(" %s: %v", ev.Duration.Round(time.Millisecond), ev.Err)
+	}
+	return " " + ev.Duration.Round(time.Millisecond).String()
+}
+
+func (a *app) output(w interface{ Write([]byte) (int, error) }, ev exec.Event) {
+	if len(ev.Output) == 0 {
+		return
+	}
+	w.Write(ev.Output)
+	if !strings.HasSuffix(string(ev.Output), "\n") {
+		fmt.Fprintln(w)
+	}
+}
+
+func (n *tally) summary(test bool) string {
+	actions := n.ran + n.cached + n.failed + n.skipped
+	s := fmt.Sprintf("everything: %d %s", actions, plural(actions, "action"))
+	if actions > 0 {
+		s += fmt.Sprintf(": %d ran, %d cached", n.ran, n.cached)
+		if n.failed > 0 {
+			s += fmt.Sprintf(", %d failed", n.failed)
+		}
+		if n.skipped > 0 {
+			s += fmt.Sprintf(", %d not run", n.skipped)
+		}
+	}
+	if test {
+		s += fmt.Sprintf("; %d %s: %d passed", n.total, plural(n.total, "test"), n.passed)
+		if n.tfailed > 0 {
+			s += fmt.Sprintf(", %d failed", n.tfailed)
+		}
+		if n.tskipped > 0 {
+			s += fmt.Sprintf(", %d not run", n.tskipped)
+		}
+	}
+	return s
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return word
+	}
+	return word + "s"
+}
+
+func (a *app) clean(args []string) int {
+	fs := a.flags("clean", "[-cache]", "Removes the workspace's .everything: the outs builds put there.")
+	all := fs.Bool("cache", false, "remove the cache too, which every workspace shares")
+	rest, err := parse(fs, args)
+	if err != nil {
+		return flagExit(err)
+	}
+	if len(rest) > 0 {
+		fs.Usage()
+		return 2
+	}
+	root, ok := a.root()
+	if !ok {
+		return 1
+	}
+	dirs := []string{filepath.Join(root, stateDir)}
+	if *all {
+		d, err := cacheDir()
+		if err != nil {
+			return a.fail(err)
+		}
+		dirs = append(dirs, d)
+	}
+	for _, d := range dirs {
+		if err := os.RemoveAll(d); err != nil {
+			return a.fail(err)
+		}
+	}
+	return 0
+}

@@ -43,6 +43,15 @@ var builtinKinds = map[string]bool{
 	KindGoModule: true, KindGoLibrary: true, KindGoBinary: true, KindGoTest: true,
 }
 
+// goDefaults are the Go kinds' built-in defaults, for what neither the
+// target nor a rule block sets. A go_binary's outs default to its name.
+// Each runs in its package's directory with the go command from PATH.
+var goDefaults = map[string]*Rule{
+	KindGoLibrary: {Kind: KindGoLibrary, Cmd: "go build .", set: map[string]bool{"cmd": true}},
+	KindGoBinary:  {Kind: KindGoBinary, Cmd: `go build -trimpath -o "$OUT" .`, set: map[string]bool{"cmd": true}},
+	KindGoTest:    {Kind: KindGoTest, Test: true, Cmd: "go test .", set: map[string]bool{"cmd": true}},
+}
+
 // fixedKinds can't be redeclared with a rule block.
 var fixedKinds = map[string]bool{KindGenrule: true, KindTest: true, KindGroup: true}
 

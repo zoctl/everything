@@ -200,4 +200,84 @@ func TestGen(t *testing.T) {
 	if out, errs, code := everything(t, "-C", dir, "gen", "-check"); code != 0 || out != "" {
 		t.Errorf("gen -check after gen = %d %q, stderr %q", code, out, errs)
 	}
+
+	// What gen wrote builds and tests with the Go kinds' own cmds.
+	t.Setenv("EVERYTHING_CACHE", filepath.Join(t.TempDir(), "cache"))
+	out, errs, code := everything(t, "-C", dir, "build", "//...")
+	if code != 0 || out != ".everything/out/cmd/x/x\n" || !strings.Contains(errs, "everything: 2 actions: 2 ran, 0 cached") {
+		t.Fatalf("build //... = %d %q, stderr %q", code, out, errs)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, ".everything", "out", "cmd", "x", "x")); err != nil || fi.Mode()&0o111 == 0 {
+		t.Errorf("cmd/x/x: %v %v", fi, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, ".everything", ".gitignore")); string(b) != "*\n" {
+		t.Errorf(".everything/.gitignore = %q", b)
+	}
+	os.WriteFile(filepath.Join(dir, "a", "a_test.go"), []byte("package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n"), 0o644)
+	everything(t, "-C", dir, "gen")
+	out, errs, code = everything(t, "-C", dir, "test", "//...")
+	if code != 0 || !strings.HasPrefix(out, "PASS   //a:a_test ") || !strings.Contains(errs, "2 cached; 1 test: 1 passed") {
+		t.Errorf("test //... = %d %q, stderr %q", code, out, errs)
+	}
+}
+
+func TestBuild(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("EVERYTHING_CACHE", filepath.Join(dir, "cache"))
+	ws := filepath.Join(dir, "ws")
+	for name, body := range map[string]string{
+		"everything.hcl": "",
+		"BUILD.hcl": `
+genrule "hi" {
+  outs = ["hi.txt"]
+  cmd  = "echo hi > $OUT"
+}
+
+genrule "bad" {
+  outs = ["bad.txt"]
+  cmd  = "echo oops >&2; exit 2"
+}
+
+test "ok" {
+  srcs = [":hi"]
+  cmd  = "grep -q hi $SRCS"
+}
+
+test "late" {
+  srcs = [":bad"]
+  cmd  = "true"
+}
+`,
+	} {
+		p := filepath.Join(ws, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, errs, code := everything(t, "-C", ws, "build", ":hi")
+	if code != 0 || out != ".everything/out/hi.txt\n" || !strings.HasPrefix(errs, "built  //:hi ") || !strings.HasSuffix(errs, "everything: 1 action: 1 ran, 0 cached\n") {
+		t.Errorf("build :hi = %d %q, stderr %q", code, out, errs)
+	}
+	out, errs, code = everything(t, "-C", ws, "test", "-k", ":ok", ":late")
+	wantOut := "PASS   //:ok (cached)\n"
+	if code != 1 || !strings.Contains(out, "PASS   //:ok ") || !strings.Contains(out, "SKIP   //:late (not run: what it needs failed)\n") ||
+		!strings.Contains(errs, "FAILED //:bad ") || !strings.Contains(errs, ": exit status 2\noops\n") ||
+		!strings.HasSuffix(errs, "everything: 2 actions: 0 ran, 1 cached, 1 failed; 2 tests: 1 passed, 1 not run\n") {
+		t.Errorf("test = %d %q, stderr %q", code, out, errs)
+	}
+	if out, _, _ = everything(t, "-C", ws, "test", ":ok"); out != wantOut {
+		t.Errorf("test again = %q, want %q", out, wantOut)
+	}
+	if _, errs, code := everything(t, "-C", ws, "build"); code != 2 || !strings.Contains(errs, "Usage: everything build") {
+		t.Errorf("build without patterns = %d %q", code, errs)
+	}
+	if _, _, code := everything(t, "-C", ws, "clean", "-cache"); code != 0 {
+		t.Errorf("clean -cache = %d", code)
+	}
+	for _, d := range []string{filepath.Join(ws, ".everything"), filepath.Join(dir, "cache")} {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Errorf("clean -cache left %s", d)
+		}
+	}
 }

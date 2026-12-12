@@ -405,6 +405,12 @@ func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl
 	if rule != nil {
 		pl.applyRule(p, rule, set)
 	}
+	if def := goDefaults[kind]; def != nil {
+		pl.applyRule(p, def, set)
+		if kind == KindGoBinary && !set["outs"] {
+			t.Outs, set["outs"] = []string{name}, true
+		}
+	}
 	diags = append(diags, checkKind(t, set)...)
 	for i, o := range t.Outs {
 		t.Outs[i] = path.Join(pl.pkg.Pkg, o)
@@ -416,7 +422,7 @@ func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl
 // merges, the target's keys winning.
 func (pl *pkgLoader) applyRule(p *pending, rule *Rule, set map[string]bool) {
 	t := p.t
-	t.Test = rule.Test
+	t.Test = t.Test || rule.Test
 	if !set["cmd"] && rule.set["cmd"] {
 		t.Cmd, set["cmd"] = rule.Cmd, true
 	}
