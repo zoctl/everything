@@ -51,47 +51,58 @@ type Options struct {
 	// Dirs limits changes to BUILD.hcl files at or below these absolute
 	// directories; empty means the whole workspace.
 	Dirs []string
+	// Cache is the directory Run keeps what it read of Go files in, as
+	// CachedInfer does; empty for none.
+	Cache string
 }
 
 // Infer works out the Go targets of every repo in w, by repo and package
 // directory: what the loader adds to the BUILD.hcl ones.
-func Infer(w *build.Workspace) (map[*build.Repo]map[string][]build.Inferred, error) {
-	want, _, _, err := infer(w)
-	return want, err
+func Infer(w *build.Workspace) (*build.Inference, error) {
+	return infer(w, nil)
 }
 
-// infer is Infer, plus each repo's directories and what's odd about
-// the Go code.
-func infer(w *build.Workspace) (map[*build.Repo]map[string][]Rule, map[*build.Repo][]string, []string, error) {
+// CachedInfer is Infer keeping what it reads of each Go file in a file
+// under dir, by the workspace root, so a load reads only the files that
+// changed since the last one.
+func CachedInfer(dir string) build.Inferrer {
+	return func(w *build.Workspace) (*build.Inference, error) {
+		c := openCache(dir, w.Root)
+		inf, err := infer(w, c)
+		if err == nil {
+			c.save()
+		}
+		return inf, err
+	}
+}
+
+func infer(w *build.Workspace, c *scanCache) (*build.Inference, error) {
 	type repoScan struct {
 		repo *build.Repo
 		mods []*goModule
 		pkgs []*goPkg
 	}
 	var scans []*repoScan
-	var warnings []string
-	allDirs := map[*build.Repo][]string{}
+	inf := &build.Inference{Targets: map[*build.Repo]map[string][]Rule{}, Warnings: map[*build.Repo][]string{}}
 	byImport := map[string]*goPkg{}
 	var allMods []*goModule
 	for _, r := range w.Repos {
 		dirs, err := w.Dirs(r)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
-		allDirs[r] = dirs
-		mods, pkgs, warns := scanGo(r, dirs)
-		warnings = append(warnings, warns...)
+		mods, pkgs, warns := scanGo(r, dirs, c)
+		inf.Warnings[r] = append(inf.Warnings[r], warns...)
 		scans = append(scans, &repoScan{repo: r, mods: mods, pkgs: pkgs})
 		allMods = append(allMods, mods...)
 		for _, p := range pkgs {
 			if prev := byImport[p.importPath]; prev != nil {
-				warnings = append(warnings, fmt.Sprintf("%s is in %s and %s; deps use the first", p.importPath, prev.label().PkgString(), p.label().PkgString()))
+				inf.Warnings[r] = append(inf.Warnings[r], fmt.Sprintf("%s is in %s and %s; deps use the first", p.importPath, prev.label().PkgString(), p.label().PkgString()))
 				continue
 			}
 			byImport[p.importPath] = p
 		}
 	}
-	all := map[*build.Repo]map[string][]Rule{}
 	for _, s := range scans {
 		want := map[string][]Rule{}
 		for _, m := range s.mods {
@@ -104,11 +115,11 @@ func infer(w *build.Workspace) (map[*build.Repo]map[string][]Rule, map[*build.Re
 		for _, p := range s.pkgs {
 			rules, warns := goRules(p, byImport, allMods)
 			want[p.dir] = append(want[p.dir], rules...)
-			warnings = append(warnings, warns...)
+			inf.Warnings[s.repo] = append(inf.Warnings[s.repo], warns...)
 		}
-		all[s.repo] = want
+		inf.Targets[s.repo] = want
 	}
-	return all, allDirs, warnings, nil
+	return inf, nil
 }
 
 // Run reads the workspace's config and source tree and works out the
@@ -124,14 +135,23 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 	if diags.HasErrors() {
 		return w, nil, diags
 	}
-	all, allDirs, warnings, err := infer(w)
+	var c *scanCache
+	if opts.Cache != "" {
+		c = openCache(opts.Cache, w.Root)
+	}
+	inf, err := infer(w, c)
 	if err != nil {
 		return w, nil, append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: "Can't read repo", Detail: err.Error()})
 	}
-	res := &Result{Warnings: warnings}
+	c.save()
+	res := &Result{}
 	for _, r := range w.Repos {
-		want := all[r]
-		for _, dir := range allDirs[r] {
+		res.Warnings = append(res.Warnings, inf.Warnings[r]...)
+	}
+	for _, r := range w.Repos {
+		want := inf.Targets[r]
+		dirs, _ := w.Dirs(r)
+		for _, dir := range dirs {
 			abs := filepath.Join(r.Dir, filepath.FromSlash(dir))
 			if !inDirs(abs, opts.Dirs) {
 				continue

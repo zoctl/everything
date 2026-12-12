@@ -65,9 +65,11 @@ type app struct {
 	stdout, stderr io.Writer
 	cwd            string
 	workspace      string
+	warned         bool // the inference warnings are printed
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	build.Version = version
 	fs := flag.NewFlagSet("everything", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
@@ -187,7 +189,17 @@ func (a *app) load() (*build.Workspace, *graph.Graph, bool) {
 	if !ok {
 		return nil, nil, false
 	}
-	w, diags := build.LoadWith(root, gen.Infer)
+	infer := gen.Infer
+	if dir, err := cacheDir(); err == nil {
+		infer = gen.CachedInfer(dir)
+	}
+	w, diags := build.LoadWith(root, infer)
+	if !a.warned {
+		for _, warn := range w.Warnings {
+			fmt.Fprintln(a.stderr, "everything: warning:", a.rel(w.Root, warn))
+		}
+		a.warned = true
+	}
 	if diags.HasErrors() {
 		a.printDiags(w, diags)
 		return nil, nil, false
@@ -426,6 +438,9 @@ workspace and checks it.`)
 		}
 		opts.Dirs = append(opts.Dirs, dir)
 	}
+	if dir, err := cacheDir(); err == nil {
+		opts.Cache = dir
+	}
 	w, res, diags := gen.Run(root, opts)
 	if diags.HasErrors() {
 		a.printDiags(w, diags)
@@ -434,6 +449,7 @@ workspace and checks it.`)
 	for _, warn := range res.Warnings {
 		fmt.Fprintln(a.stderr, "everything gen:", a.rel(w.Root, warn))
 	}
+	a.warned = true
 	for _, c := range res.Changes {
 		verb := "write"
 		switch {

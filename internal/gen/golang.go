@@ -27,6 +27,9 @@ type goModule struct {
 	dir  string // slash path from the repo root
 	path string // the module path
 	sum  bool   // there's a go.sum beside it
+	// goMinor is N in the go 1.N line: every Go that builds the module
+	// has the go1.N release tag and those before it.
+	goMinor int
 }
 
 func (m *goModule) label() label.Label {
@@ -93,8 +96,8 @@ func goSkip(rel string) bool {
 var otherSrcs = map[string]bool{".s": true, ".S": true, ".c": true, ".h": true, ".cc": true, ".cpp": true, ".cxx": true, ".hh": true, ".hpp": true, ".hxx": true, ".m": true, ".syso": true}
 
 // scanGo finds r's Go modules and packages among dirs, the directories
-// the loader would see.
-func scanGo(r *build.Repo, dirs []string) ([]*goModule, []*goPkg, []string) {
+// the loader would see, reading Go files through c when it isn't nil.
+func scanGo(r *build.Repo, dirs []string, c *scanCache) ([]*goModule, []*goPkg, []string) {
 	var warns []string
 	mods := map[string]*goModule{}
 	var modList []*goModule
@@ -104,13 +107,13 @@ func scanGo(r *build.Repo, dirs []string) ([]*goModule, []*goPkg, []string) {
 		if err != nil {
 			continue
 		}
-		mp := modulePath(src)
+		mp, minor := modulePath(src)
 		if mp == "" {
 			warns = append(warns, fmt.Sprintf("%s: no module line", filepath.Join(abs, "go.mod")))
 			continue
 		}
 		_, err = os.Stat(filepath.Join(abs, "go.sum"))
-		m := &goModule{repo: r, dir: d, path: mp, sum: err == nil}
+		m := &goModule{repo: r, dir: d, path: mp, sum: err == nil, goMinor: minor}
 		mods[d] = m
 		modList = append(modList, m)
 	}
@@ -123,7 +126,7 @@ func scanGo(r *build.Repo, dirs []string) ([]*goModule, []*goPkg, []string) {
 		if m == nil {
 			continue
 		}
-		p, w := readGoDir(r, d, m)
+		p, w := readGoDir(r, d, m, c)
 		warns = append(warns, w...)
 		if p != nil {
 			pkgs = append(pkgs, p)
@@ -146,8 +149,11 @@ func nearestModule(mods map[string]*goModule, dir string) *goModule {
 	}
 }
 
-// modulePath reads the module line of a go.mod.
-func modulePath(src []byte) string {
+// modulePath reads the module line of a go.mod, and N from its go 1.N
+// line (0 without one).
+func modulePath(src []byte) (string, int) {
+	var mod string
+	minor := 0
 	sc := bufio.NewScanner(bytes.NewReader(src))
 	for sc.Scan() {
 		line := sc.Text()
@@ -155,19 +161,29 @@ func modulePath(src []byte) string {
 			line = line[:i]
 		}
 		f := strings.Fields(line)
-		if len(f) == 2 && f[0] == "module" {
+		if len(f) != 2 {
+			continue
+		}
+		switch f[0] {
+		case "module":
+			mod = f[1]
 			if s, err := strconv.Unquote(f[1]); err == nil {
-				return s
+				mod = s
 			}
-			return f[1]
+		case "go":
+			v, ok := strings.CutPrefix(f[1], "1.")
+			v, _, _ = strings.Cut(v, ".")
+			if n, err := strconv.Atoi(v); ok && err == nil {
+				minor = n
+			}
 		}
 	}
-	return ""
+	return mod, minor
 }
 
 // readGoDir reads the Go files in one directory, nil when there are
 // none.
-func readGoDir(r *build.Repo, dir string, m *goModule) (*goPkg, []string) {
+func readGoDir(r *build.Repo, dir string, m *goModule, c *scanCache) (*goPkg, []string) {
 	abs := filepath.Join(r.Dir, filepath.FromSlash(dir))
 	entries, err := os.ReadDir(abs)
 	if err != nil {
@@ -199,12 +215,12 @@ func readGoDir(r *build.Repo, dir string, m *goModule) (*goPkg, []string) {
 			}
 			continue
 		}
-		f, err := readGoFile(filepath.Join(abs, n))
+		f, err := c.read(filepath.Join(abs, n))
 		if err != nil {
 			warns = append(warns, err.Error())
 			continue
 		}
-		if f.ignored {
+		if !f.builds(m.goMinor) {
 			continue
 		}
 		if strings.HasSuffix(n, "_test.go") {
@@ -288,7 +304,19 @@ type goFile struct {
 	pkg     string
 	imports []string
 	embeds  []string // go:embed patterns
-	ignored bool     // a build constraint no build satisfies, like ignore
+	build   []string // //go:build lines
+}
+
+// builds reports whether some build of a module whose go line is
+// 1.goMinor compiles f: false for //go:build ignore, or for !go1.21
+// in a module that needs Go 1.21 or later.
+func (f *goFile) builds(goMinor int) bool {
+	for _, line := range f.build {
+		if x, err := constraint.Parse(line); err == nil && !satisfiable(x, goMinor) {
+			return false
+		}
+	}
+	return true
 }
 
 func readGoFile(name string) (*goFile, error) {
@@ -307,11 +335,8 @@ func readGoFile(name string) (*goFile, error) {
 			break
 		}
 		for _, c := range cg.List {
-			if !constraint.IsGoBuild(c.Text) {
-				continue
-			}
-			if x, err := constraint.Parse(c.Text); err == nil && !satisfiable(x) {
-				gf.ignored = true
+			if constraint.IsGoBuild(c.Text) {
+				gf.build = append(gf.build, c.Text)
 			}
 		}
 	}
@@ -346,19 +371,33 @@ func readGoFile(name string) (*goFile, error) {
 	return gf, nil
 }
 
-// satisfiable reports whether some set of tags without ignore makes x
-// true. Files behind //go:build ignore, or a constraint nothing meets,
-// aren't part of any build.
-func satisfiable(x constraint.Expr) bool {
+// satisfiable reports whether some set of tags without ignore, and with
+// the release tags up to go1.goMinor, makes x true. Files behind
+// //go:build ignore, or a constraint nothing meets, aren't part of any
+// build.
+func satisfiable(x constraint.Expr, goMinor int) bool {
 	tags := map[string]bool{}
-	x.Eval(func(t string) bool { tags[t] = true; return true })
-	delete(tags, "ignore")
+	fixed := map[string]bool{"ignore": false}
+	x.Eval(func(t string) bool {
+		if v, ok := strings.CutPrefix(t, "go1."); ok && goMinor > 0 {
+			if n, err := strconv.Atoi(v); err == nil && n <= goMinor {
+				fixed[t] = true
+			}
+		}
+		if _, ok := fixed[t]; !ok {
+			tags[t] = true
+		}
+		return true
+	})
 	names := keys(tags)
 	if len(names) > 16 {
 		return true
 	}
 	for bits := 0; bits < 1<<len(names); bits++ {
 		on := map[string]bool{}
+		for t, v := range fixed {
+			on[t] = v
+		}
 		for i, n := range names {
 			on[n] = bits&(1<<i) != 0
 		}

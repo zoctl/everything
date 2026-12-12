@@ -1,16 +1,19 @@
 package build
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
 
 // fakeInfer infers the same targets for every repo that has dir a.
-func fakeInfer(w *Workspace) (map[*Repo]map[string][]Inferred, error) {
-	out := map[*Repo]map[string][]Inferred{}
+func fakeInfer(w *Workspace) (*Inference, error) {
+	out := &Inference{Targets: map[*Repo]map[string][]Inferred{}, Warnings: map[*Repo][]string{}}
 	for _, r := range w.Repos {
-		out[r] = map[string][]Inferred{
+		out.Warnings[r] = []string{"odd " + r.Name, "odd " + r.Name}
+		out.Targets[r] = map[string][]Inferred{
 			"": {{Kind: KindGoModule, Name: "go_mod", Srcs: []string{"go.mod"}}},
 			"a": {
 				{Kind: KindGoLibrary, Name: "a", Srcs: []string{"a.go"}, Deps: []string{"//:go_mod"}},
@@ -49,6 +52,58 @@ func TestInfer(t *testing.T) {
 	}
 	if !strings.HasSuffix(tg.Range.Filename, "a/a_test.go") {
 		t.Errorf("a_test range %v", tg.Range)
+	}
+	if want := []string{"odd "}; !reflect.DeepEqual(w.Warnings, want) {
+		t.Errorf("warnings = %q, want %q, once and not lib's", w.Warnings, want)
+	}
+}
+
+// Inferred srcs can be anywhere below the package, as go:embed's are:
+// in a subpackage or a dot directory.
+func TestInferredSrcsCrossPackages(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"everything.hcl": "",
+		"x.go":           "",
+		"sub/BUILD.hcl":  `group "g" {}`,
+		"sub/data.txt":   "",
+		"sub/more.txt":   "",
+		".hidden/d.txt":  "",
+	})
+	infer := func(w *Workspace) (*Inference, error) {
+		return &Inference{Targets: map[*Repo]map[string][]Inferred{w.Repos[0]: {
+			"": {{Kind: KindGoLibrary, Name: "x", Srcs: []string{"x.go", "sub/data.txt", ".hidden/d.txt"}}},
+		}}}, nil
+	}
+	w, diags := LoadWith(dir, infer)
+	if diags.HasErrors() {
+		t.Fatal(diagText(w, diags))
+	}
+	if x := target(t, w, "//:x"); !reflect.DeepEqual(x.Srcs, []string{"x.go", "sub/data.txt", ".hidden/d.txt"}) {
+		t.Errorf("srcs %q", x.Srcs)
+	}
+	// Written in a BUILD.hcl, such a src is an error.
+	os.WriteFile(filepath.Join(dir, BuildFile), []byte(`go_library "x" { srcs = ["sub/more.txt"] }`), 0o644)
+	if _, diags := LoadWith(dir, infer); !strings.Contains(diags.Error(), "is in package //sub") {
+		t.Errorf("diags = %v", diags)
+	}
+}
+
+func TestFileSrcGlob(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"everything.hcl": "",
+		"spec/a.go":      "",
+		"spec/b.go":      "",
+		"spec/c.txt":     "",
+		"spec/BUILD.hcl": `group "spec" {}`,
+		"BUILD.hcl":      `group "g" { srcs = ["//spec:*.go", "//spec:*.none"] }`,
+	})
+	w := load(t, dir)
+	g := target(t, w, "//:g")
+	if want := []string{"spec/a.go", "spec/b.go"}; !reflect.DeepEqual(g.Srcs, want) {
+		t.Errorf("srcs = %q, want %q", g.Srcs, want)
+	}
+	if len(g.Refs) != 1 || g.Refs[0].To.Name != "*.none" {
+		t.Errorf("refs = %v, want *.none left for the graph to report", g.Refs)
 	}
 }
 

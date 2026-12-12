@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -67,8 +68,13 @@ type Workspace struct {
 	Repos      []*Repo   // Repos[0] is the main repo, named ""
 	Targets    []*Target // sorted by label
 	Toolchains map[string]*Toolchain
+	// Warnings are what's odd about the code targets were inferred
+	// from, like a directory with two Go packages, which loading leaves
+	// out.
+	Warnings []string
 
 	parser *hclparse.Parser
+	dirs   map[*Repo][]string
 }
 
 // A Repo is one source tree with its own labels: //pkg:name inside it,
@@ -144,9 +150,15 @@ type Inferred struct {
 	Deps  []string // labels, relative to the package
 }
 
-// An Inferrer works out the targets of every repo in w, by repo and
-// then by package directory (a slash path from the repo root).
-type Inferrer func(w *Workspace) (map[*Repo]map[string][]Inferred, error)
+// An Inference is what an Inferrer works out for each repo: targets by
+// package directory (a slash path from the repo root), and warnings.
+type Inference struct {
+	Targets  map[*Repo]map[string][]Inferred
+	Warnings map[*Repo][]string
+}
+
+// An Inferrer works out the targets of the repos in w.
+type Inferrer func(w *Workspace) (*Inference, error)
 
 // Load reads the workspace rooted at root with only its BUILD.hcl
 // targets. The workspace comes back even with errors so the diagnostics
@@ -165,20 +177,23 @@ func LoadWith(root string, infer Inferrer) (*Workspace, hcl.Diagnostics) {
 	if diags.HasErrors() {
 		return w, diags
 	}
-	var inferred map[*Repo]map[string][]Inferred
-	if infer != nil {
+	inf := &Inference{}
+	if infer != nil && w.infers() {
 		var err error
-		if inferred, err = infer(w); err != nil {
+		if inf, err = infer(w); err != nil {
 			return w, append(diags, errorf("Can't infer targets", "%v", err))
 		}
 	}
 	for _, r := range w.Repos {
 		var in map[string][]Inferred
 		if r.Infer {
-			in = inferred[r]
+			in = inf.Targets[r]
+			w.Warnings = append(w.Warnings, inf.Warnings[r]...)
 		}
 		diags = append(diags, w.loadRepo(r, in)...)
 	}
+	sort.Strings(w.Warnings)
+	w.Warnings = slices.Compact(w.Warnings)
 	sort.Slice(w.Targets, func(i, j int) bool {
 		return label.Compare(w.Targets[i].Label, w.Targets[j].Label) < 0
 	})
@@ -186,10 +201,19 @@ func LoadWith(root string, infer Inferrer) (*Workspace, hcl.Diagnostics) {
 	return w, diags
 }
 
+func (w *Workspace) infers() bool {
+	for _, r := range w.Repos {
+		if r.Infer {
+			return true
+		}
+	}
+	return false
+}
+
 // LoadConfig reads the workspace's everything.hcl files and finds its
 // repos, but none of their BUILD.hcl.
 func LoadConfig(root string) (*Workspace, hcl.Diagnostics) {
-	w := &Workspace{parser: hclparse.NewParser(), Toolchains: map[string]*Toolchain{}}
+	w := &Workspace{parser: hclparse.NewParser(), Toolchains: map[string]*Toolchain{}, dirs: map[*Repo][]string{}}
 	abs, err := realDir(root)
 	if err != nil {
 		return w, hcl.Diagnostics{errorf("No workspace", "%v", err)}
@@ -268,6 +292,10 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			v, ds := evalBool(a, ctx)
 			diags = append(diags, ds...)
 			r.Infer = v
+			continue
+		}
+		if a.Name == "required_version" {
+			diags = append(diags, checkVersion(a, ctx)...)
 			continue
 		}
 		if a.Name != "ignore" {

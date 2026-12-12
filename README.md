@@ -57,6 +57,8 @@ are skipped.
 ignore = ["node_modules", "third_party/big"]
 infer  = false                  # only BUILD.hcl targets in this repo
 
+required_version = "~> 0.5"     # 0.5 or later, before 1.0
+
 repo "shared" {
   path = "../shared"            # relative to this file, or absolute
 }
@@ -94,6 +96,13 @@ reads the same whether it's the workspace or a dependency of one. A
 `rule` declares a kind of target: its `cmd`, `outs`, `tools`,
 `toolchains`, `env` and `tags` are defaults a target can override, and
 `env` merges, the target's keys winning.
+
+`required_version` is the versions of everything that load the repo,
+constraints split by commas: `0.5.1` (or `= 0.5.1`), `!=`, `>`, `>=`,
+`<`, `<=`, and `~>`, which lets only the last part given grow (`~> 0.5`
+is `>= 0.5, < 1.0`, `~> 0.5.1` is `>= 0.5.1, < 0.6`). Any other version
+stops with an error before anything loads. A build of everything
+without a version, like `go install`'s, passes.
 
 A `toolchain` is an archive (`.tar.gz`, `.tar` or `.zip`) actions run
 tools from. `url` can use `${version}`, `${os}` and `${arch}` (Go's
@@ -147,7 +156,8 @@ block can give the Go kinds defaults; every other kind comes from one.
 A target takes `srcs`, `deps`, `outs`, `tools`, `toolchains`, `cmd`,
 `env` and `tags`. In `srcs`, a label is another target whose outs are
 inputs, or a file elsewhere in the repo when no target has that name
-(`//deploy:agent.yaml` is `deploy/agent.yaml`). A file another target
+(`//deploy:agent.yaml` is `deploy/agent.yaml`), or with `*`, `?` or `[`
+in its name, the files there that match (`//spec:*.go`). A file another target
 in the package makes refers to that target, and anything else has to be
 a file in the package. `deps` are
 targets this one needs, `tools` are targets whose outs run during
@@ -183,10 +193,11 @@ Each directory of Go files gets a `go_library` (a `go_binary` for
 `package main`) named after its import path's last element, so
 `//greet` means `//greet:greet`, and a `go_test` for its `_test.go`
 files. `srcs` are the Go files and the files beside them that `go
-build` compiles (`.s`, `.c`, `.h`, ...), plus what `//go:embed` takes;
-a test also gets its `testdata/`. Files behind a build constraint no
-build meets, like `//go:build ignore`, are left out; files for other
-platforms aren't.
+build` compiles (`.s`, `.c`, `.h`, ...), plus what `//go:embed` takes,
+even from below another package; a test also gets its `testdata/`.
+Files behind a build constraint no build meets are left out, like
+`//go:build ignore`, or `!go1.24` in a module whose `go` line is 1.24
+or later; files for other platforms aren't.
 
 `deps` are the module's `go_mod` and the packages the files import
 that live in the workspace: `//pkg` in the same repo, `@repo//pkg` in
@@ -208,10 +219,18 @@ go_test "agent_test" {
 }
 ```
 
-What it costs: the graph depends on the code and on this version of
-everything, and isn't in code review. `infer = false` in a repo's
-`everything.hcl` turns it off there, and its targets are only those in
-its `BUILD.hcl` files.
+What inference can't make sense of, like a directory with two packages,
+it leaves out and prints as a warning, on every command.
+
+It reads only the Go files that changed since the last load: what it
+found in each is kept in the cache's `scan/`, with the file's size and
+modification time. On Go's own source tree (6,500 Go files) that takes
+a load from 0.3 s to 0.15 s.
+
+What it costs: the graph depends on the code and on the version of
+everything, and isn't in code review. `required_version` pins the
+second. `infer = false` in a repo's `everything.hcl` turns inference off
+there, and its targets are only those in its `BUILD.hcl` files.
 
 ### Writing them down
 
@@ -227,8 +246,7 @@ new and drops Go targets whose packages are gone, and a `BUILD.hcl`
 left empty goes too. A `# keep` comment above a target, or beside its
 `srcs` or `deps`, keeps gen's hands off it, and a Go target with more
 than `srcs` and `deps` (an `env`, say) is never removed: gen says so
-instead. gen also prints what's odd about the Go code, like a directory
-with two packages, which loading leaves out quietly.
+instead. Like a load, gen prints what's odd about the Go code.
 
 ```
 everything gen               # the whole workspace

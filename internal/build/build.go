@@ -107,7 +107,14 @@ func (w *Workspace) newTree(r *Repo) *tree {
 // directories starting with a dot, the ones in ignore, other repos and
 // any with an everything.hcl of their own.
 func (w *Workspace) Dirs(r *Repo) ([]string, error) {
-	return w.newTree(r).dirs()
+	if d, ok := w.dirs[r]; ok {
+		return d, nil
+	}
+	d, err := w.newTree(r).dirs()
+	if err == nil && w.dirs != nil {
+		w.dirs[r] = d
+	}
+	return d, err
 }
 
 func (t *tree) dirs() ([]string, error) {
@@ -141,7 +148,7 @@ func (t *tree) dirs() ([]string, error) {
 func (w *Workspace) loadRepo(r *Repo, inferred map[string][]Inferred) hcl.Diagnostics {
 	t := w.newTree(r)
 	var diags hcl.Diagnostics
-	dirs, err := t.dirs()
+	dirs, err := w.Dirs(r)
 	if err != nil {
 		return append(diags, errorf("Can't read repo", "%v", err))
 	}
@@ -180,6 +187,9 @@ type pending struct {
 	srcs   []string
 	ranges []hcl.Range
 	refs   []Ref // deps and tools
+	// found are srcs inference found that may be in a subpackage or a
+	// directory the loader skips: go:embed reaches both.
+	found map[string]bool
 }
 
 func (w *Workspace) loadPackage(t *tree, pkg string, inferred []Inferred) hcl.Diagnostics {
@@ -475,6 +485,12 @@ func (pl *pkgLoader) addInferred(p *pending, in Inferred) hcl.Diagnostics {
 	var diags hcl.Diagnostics
 	rng := p.t.Range
 	srcs := append([]string(nil), in.Srcs...)
+	if p.found == nil {
+		p.found = map[string]bool{}
+	}
+	for _, s := range in.Srcs {
+		p.found[s] = true
+	}
 	if len(in.Globs) > 0 {
 		files, err := pl.list()
 		if err != nil {
@@ -611,7 +627,7 @@ func (pl *pkgLoader) resolveSrcs(p *pending, outs map[string]*Target) hcl.Diagno
 			refs = append(refs, Ref{To: l, Kind: Src, Range: p.ranges[i]})
 			continue
 		}
-		if err := pl.checkPath(s); err != nil {
+		if err := pl.checkPath(s); err != nil && (!p.found[s] || cleanRel(s) != nil) {
 			diags = append(diags, errorAt(p.ranges[i], "Invalid src", "srcs: %v.", err))
 			continue
 		}
@@ -702,7 +718,8 @@ func (pl *pkgLoader) list() ([]string, error) {
 
 // fileSrcs turns srcs labels that name no target into files when the
 // label's directory in the same repo has that file, as in
-// srcs = ["//deploy:agent.yaml"].
+// srcs = ["//deploy:agent.yaml"], or with *, ? or [ in the name, the
+// files there that match it, as in "//spec:*.go".
 func (w *Workspace) fileSrcs() {
 	known := map[label.Label]bool{}
 	for _, t := range w.Targets {
@@ -713,9 +730,11 @@ func (w *Workspace) fileSrcs() {
 		var refs []Ref
 		for _, r := range t.Refs {
 			if r.Kind == Src && !known[r.To] && r.To.Repo == t.Label.Repo {
-				if f, ok := w.sourceFile(r.To, trees); ok {
-					if !contains(t.Srcs, f) {
-						t.Srcs = append(t.Srcs, f)
+				if files := w.sourceFiles(r.To, trees); len(files) > 0 {
+					for _, f := range files {
+						if !contains(t.Srcs, f) {
+							t.Srcs = append(t.Srcs, f)
+						}
 					}
 					continue
 				}
@@ -726,12 +745,12 @@ func (w *Workspace) fileSrcs() {
 	}
 }
 
-// sourceFile returns l as a file's slash path from its repo's root when
-// there's a file there the loader doesn't skip.
-func (w *Workspace) sourceFile(l label.Label, trees map[*Repo]*tree) (string, bool) {
+// sourceFiles returns the files l names, as slash paths from its repo's
+// root, when they're in a directory the loader doesn't skip.
+func (w *Workspace) sourceFiles(l label.Label, trees map[*Repo]*tree) []string {
 	r := w.Repo(l.Repo)
 	if r == nil {
-		return "", false
+		return nil
 	}
 	t := trees[r]
 	if t == nil {
@@ -740,15 +759,34 @@ func (w *Workspace) sourceFile(l label.Label, trees map[*Repo]*tree) (string, bo
 	}
 	for d := l.Pkg; d != "" && d != "."; d = path.Dir(d) {
 		if strings.HasPrefix(path.Base(d), ".") || t.skip(d) {
-			return "", false
+			return nil
 		}
 	}
-	rel := path.Join(l.Pkg, l.Name)
-	fi, err := os.Stat(filepath.Join(r.Dir, filepath.FromSlash(rel)))
-	if err != nil || !fi.Mode().IsRegular() || l.Name == BuildFile || l.Name == ConfigFile {
-		return "", false
+	dir := filepath.Join(r.Dir, filepath.FromSlash(l.Pkg))
+	source := func(name string) bool {
+		if name == BuildFile || name == ConfigFile {
+			return false
+		}
+		fi, err := os.Stat(filepath.Join(dir, name))
+		return err == nil && fi.Mode().IsRegular()
 	}
-	return rel, true
+	if !strings.ContainsAny(l.Name, "*?[") {
+		if !source(l.Name) {
+			return nil
+		}
+		return []string{path.Join(l.Pkg, l.Name)}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if ok, _ := path.Match(l.Name, e.Name()); ok && source(e.Name()) {
+			out = append(out, path.Join(l.Pkg, e.Name()))
+		}
+	}
+	return out
 }
 
 func contains(ss []string, s string) bool {

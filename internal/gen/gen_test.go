@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zoctl/everything/internal/build"
 	"github.com/zoctl/everything/internal/graph"
@@ -401,6 +402,9 @@ func TestSatisfiable(t *testing.T) {
 		"//go:build linux && !linux\n\npackage x\n": false,
 		"//go:build !windows\n\npackage x\n":        true,
 		"//go:build ignore || linux\n\npackage x\n": true,
+		// The module says go 1.24: every Go that builds it has go1.24.
+		"//go:build !go1.24\n\npackage x\n":           false,
+		"//go:build go1.21 && !go1.30\n\npackage x\n": true,
 	} {
 		p := filepath.Join(t.TempDir(), "x.go")
 		os.WriteFile(p, []byte(src), 0o644)
@@ -408,8 +412,67 @@ func TestSatisfiable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if f.ignored == want {
-			t.Errorf("%q: ignored %v", src, f.ignored)
+		if got := f.builds(24); got != want {
+			t.Errorf("%q: builds %v", src, got)
 		}
+	}
+}
+
+func TestScanCache(t *testing.T) {
+	dir, cache := t.TempDir(), t.TempDir()
+	p := filepath.Join(dir, "x.go")
+	longAgo := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write := func(src string, age time.Duration) {
+		os.WriteFile(p, []byte(src), 0o644)
+		if age > 0 {
+			os.Chtimes(p, longAgo, longAgo)
+		}
+	}
+	read := func() *goFile {
+		c := openCache(cache, dir)
+		f, err := c.read(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.save()
+		return f
+	}
+	write("package x\n\nimport \"a\"\n", time.Hour)
+	if f := read(); f.pkg != "x" || strings.Join(f.imports, " ") != "a" {
+		t.Fatalf("first read: %+v", f)
+	}
+	if c := openCache(cache, dir); len(c.old) != 1 {
+		t.Fatalf("cache has %d files", len(c.old))
+	}
+	// Another file of the same size and time is taken from the cache:
+	// that's what the key is.
+	write("package y\n\nimport \"b\"\n", time.Hour)
+	if f := read(); f.pkg != "x" {
+		t.Errorf("same stat: %+v", f)
+	}
+	write("package y\n\nimport \"bc\"\n", time.Hour)
+	if f := read(); f.pkg != "y" || strings.Join(f.imports, " ") != "bc" {
+		t.Errorf("changed size: %+v", f)
+	}
+	// A file changed just now isn't kept: it could change again within
+	// the same time tick.
+	write("package z\n\nimport \"bc\"\n", 0)
+	if f := read(); f.pkg != "z" {
+		t.Errorf("new file: %+v", f)
+	}
+	if c := openCache(cache, dir); len(c.old) != 0 {
+		t.Errorf("a file changed just now was kept")
+	}
+	write("package x\n\nimport (\n", time.Hour)
+	for i := 0; i < 2; i++ {
+		c := openCache(cache, dir)
+		if _, err := c.read(p); err == nil {
+			t.Errorf("read %d: a syntax error read fine", i)
+		}
+		c.save()
+	}
+	os.WriteFile(filepath.Join(cache, "scan", filepath.Base(openCache(cache, dir).file)), []byte("junk"), 0o644)
+	if c := openCache(cache, dir); len(c.old) != 0 {
+		t.Errorf("junk cache read as %d files", len(c.old))
 	}
 }

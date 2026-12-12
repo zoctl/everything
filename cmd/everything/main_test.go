@@ -17,6 +17,20 @@ import (
 	"github.com/zoctl/everything/internal/fetch"
 )
 
+// TestMain gives the tests that don't set EVERYTHING_CACHE one of their
+// own, so loads keep their scan caches out of the user's.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "everything-cache")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Setenv("EVERYTHING_CACHE", dir)
+	code := m.Run()
+	fetch.RemoveAll(dir)
+	os.Exit(code)
+}
+
 // workspace writes a main repo with a lib repo beside it.
 func workspace(t *testing.T) string {
 	t.Helper()
@@ -215,6 +229,12 @@ func TestGen(t *testing.T) {
 	for _, f := range []string{"BUILD.hcl", "a/BUILD.hcl", "cmd/x/BUILD.hcl"} {
 		os.Remove(filepath.Join(dir, f))
 	}
+	// What inference leaves out shows on every load, once.
+	os.WriteFile(filepath.Join(dir, "a", "b.go"), []byte("package b\n"), 0o644)
+	if out, errs, code := everything(t, "-C", dir, "targets"); code != 0 || out != "//:go_mod\n//cmd/x:x\n" || errs != "everything: warning: //cmd/x imports example.com/x/a: module example.com/x (//) has no such package\neverything: warning: a: more than one package: a (a.go), b (b.go)\n" {
+		t.Errorf("targets with two packages in a = %d %q, stderr %q", code, out, errs)
+	}
+	os.Remove(filepath.Join(dir, "a", "b.go"))
 
 	// What gen wrote builds and tests with the Go kinds' own cmds and a
 	// go toolchain, here one running the host's go, which only works
