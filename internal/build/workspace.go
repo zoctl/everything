@@ -221,6 +221,9 @@ func LoadConfig(root string) (*Workspace, hcl.Diagnostics) {
 	w.Root = abs
 	main := &Repo{Dir: abs}
 	decls, diags := w.readConfig(main, true)
+	if !diags.HasErrors() {
+		diags = append(diags, w.readLock()...)
+	}
 	w.Repos = append(w.Repos, main)
 	for _, d := range decls {
 		r, ds := w.addRepo(d)

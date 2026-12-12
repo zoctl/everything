@@ -2,7 +2,9 @@ package build
 
 import (
 	"encoding/hex"
+	"fmt"
 	"runtime"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -14,17 +16,34 @@ import (
 // archive fetched once, checked against its sha256 and unpacked into the
 // cache, whose directories go on the PATH of the actions that name it.
 // Actions see no other tools besides the system's /usr/bin and /bin.
+//
+// A block without sha256 takes its sums, and go's its version when the
+// block gives a constraint or none, from everything.hcl.lock; fetching
+// fills in what the lock doesn't have yet.
 type Toolchain struct {
 	Name     string
-	Version  string
+	Version  string            // "" until picked, for a go one with a constraint
 	URL      string            // this platform's, with os, arch and version filled in
-	SHA256   string            // this platform's, "" when there's none
+	SHA256   string            // this platform's, "" when there's none yet
 	Platform string            // os_arch, the key sha256 is looked up by
 	Strip    string            // the directory the archive's files are in, if any
 	Path     []string          // directories to put on PATH, after strip
 	Env      map[string]string // for the actions using it; part of their key
 	Caches   []string          // variables naming a directory kept between actions, outside the key
 	Range    hcl.Range
+
+	// Want is the version as written: exact, or for go a constraint
+	// like "~> 1.26" or "" for the newest.
+	Want string
+	// SHA256s are every platform's sums known: the block's, else the
+	// lock's.
+	SHA256s map[string]string
+	// Pinned is true when the block gives sha256 itself, which the lock
+	// then leaves alone.
+	Pinned bool
+
+	picks bool // Version is picked for Want
+	block *hclsyntax.Block
 }
 
 // Platform returns the os_arch key sha256 maps are looked up by.
@@ -56,23 +75,67 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 	if !hclsyntax.ValidIdentifier(name) {
 		return nil, append(diags, errorAt(b.LabelRanges[0], "Invalid toolchain name", "%q isn't an identifier.", name))
 	}
-	tc := &Toolchain{Name: name, Platform: Platform(), Range: b.DefRange()}
+	tc := &Toolchain{Name: name, Platform: Platform(), Range: b.DefRange(), block: b}
 	for _, nb := range b.Body.Blocks {
 		diags = append(diags, unsupportedBlock(nb, "A toolchain block"))
 	}
-	vars := map[string]cty.Value{"os": cty.StringVal(runtime.GOOS), "arch": cty.StringVal(runtime.GOARCH)}
-	ctx := &hcl.EvalContext{Variables: vars, Functions: funcs()}
-	attrs := b.Body.Attributes
-	if a := attrs["version"]; a != nil {
-		var ds hcl.Diagnostics
-		tc.Version, ds = evalString(a, ctx)
-		diags = append(diags, ds...)
-	}
-	vars["version"] = cty.StringVal(tc.Version)
-	set := map[string]bool{}
 	for _, a := range sortedAttrs(b.Body) {
 		if !toolchainAttrs[a.Name] {
 			diags = append(diags, unsupportedAttr(a, "A toolchain block"))
+		}
+	}
+	if a := b.Body.Attributes["version"]; a != nil {
+		var ds hcl.Diagnostics
+		tc.Want, ds = evalString(a, tc.ctx())
+		diags = append(diags, ds...)
+		if !ds.HasErrors() && isConstraint(tc.Want) {
+			if name != "go" {
+				diags = append(diags, errorAt(a.Expr.Range(), "Invalid version", "toolchain %q needs an exact version: only go's can be a constraint, picked from go.dev.", name))
+			} else if _, err := parseConstraints(tc.Want); err != nil {
+				diags = append(diags, errorAt(a.Expr.Range(), "Invalid version", "version: %v.", err))
+			}
+		}
+	}
+	// A go block with a url of its own and no version has nothing to pick.
+	tc.picks = name == "go" && (isConstraint(tc.Want) || tc.Want == "" && b.Body.Attributes["url"] == nil)
+	if !tc.picks {
+		tc.Version = tc.Want
+	}
+	if diags.HasErrors() {
+		return tc, diags
+	}
+	diags = append(diags, tc.eval()...)
+	if tc.URL == "" && !tc.picks && !diags.HasErrors() {
+		detail := "toolchain %q needs a url, which can use ${version}, ${os} and ${arch}."
+		if name == "go" {
+			detail = "toolchain %q needs a version, or a url."
+		}
+		diags = append(diags, errorAt(b.DefRange(), "Missing url", detail, name))
+	}
+	return tc, diags
+}
+
+// isConstraint says whether a version is a constraint rather than one
+// version.
+func isConstraint(v string) bool { return strings.ContainsAny(v, "<>=!~,") }
+
+func (tc *Toolchain) ctx() *hcl.EvalContext {
+	vars := map[string]cty.Value{
+		"os":      cty.StringVal(runtime.GOOS),
+		"arch":    cty.StringVal(runtime.GOARCH),
+		"version": cty.StringVal(tc.Version),
+	}
+	return &hcl.EvalContext{Variables: vars, Functions: funcs()}
+}
+
+// eval evaluates the block's attributes but version, for tc.Version.
+func (tc *Toolchain) eval() hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	ctx := tc.ctx()
+	tc.URL, tc.Strip, tc.Path, tc.Env, tc.Caches = "", "", nil, nil, nil
+	set := map[string]bool{}
+	for _, a := range sortedAttrs(tc.block.Body) {
+		if a.Name == "version" || !toolchainAttrs[a.Name] {
 			continue
 		}
 		set[a.Name] = true
@@ -81,7 +144,8 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 		case "url":
 			tc.URL, ds = evalString(a, ctx)
 		case "sha256":
-			tc.SHA256, ds = evalSHA256(a, ctx)
+			tc.SHA256s, ds = evalSHA256(a, ctx)
+			tc.Pinned = true
 		case "strip":
 			tc.Strip, ds = evalString(a, ctx)
 			if tc.Strip != "" {
@@ -113,7 +177,7 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 		}
 		diags = append(diags, ds...)
 	}
-	if name == "go" {
+	if tc.Name == "go" {
 		if !set["url"] && tc.Version != "" {
 			tc.URL = "https://go.dev/dl/go" + tc.Version + "." + runtime.GOOS + "-" + runtime.GOARCH + ".tar.gz"
 		}
@@ -135,42 +199,115 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 	if !set["path"] {
 		tc.Path = []string{"bin"}
 	}
-	if tc.URL == "" && !diags.HasErrors() {
-		detail := "toolchain %q needs a url, which can use ${version}, ${os} and ${arch}."
-		if name == "go" {
-			detail = "toolchain %q needs a version, or a url."
-		}
-		diags = append(diags, errorAt(b.DefRange(), "Missing url", detail, name))
-	}
-	if !set["sha256"] && !diags.HasErrors() {
-		diags = append(diags, errorAt(b.DefRange(), "Missing sha256", "toolchain %q needs sha256 = { %s = \"...\" }, one per platform it runs on.", name, Platform()))
-	}
-	return tc, diags
+	tc.SHA256 = tc.SHA256s[tc.Platform]
+	return diags
 }
 
-// evalSHA256 reads a map of os_arch to hex sha256 and returns this
-// platform's.
-func evalSHA256(a *hclsyntax.Attribute, ctx *hcl.EvalContext) (string, hcl.Diagnostics) {
+// Picks says whether tc's version is picked from go.dev for Want rather
+// than given.
+func (tc *Toolchain) Picks() bool { return tc.picks }
+
+// DefaultURL says whether tc's archive is go.dev's, whose index has its
+// sums.
+func (tc *Toolchain) DefaultURL() bool {
+	return tc.Name == "go" && tc.block.Body.Attributes["url"] == nil
+}
+
+// Allows says whether version can be tc's: the one written, or for one
+// that picks, a stable version meeting Want.
+func (tc *Toolchain) Allows(version string) bool {
+	if !tc.picks {
+		return version == tc.Want
+	}
+	have, ok := parseVersion(version)
+	if !ok || strings.ContainsAny(strings.TrimPrefix(version, "v"), "abcdefghijklmnopqrstuvwxyz") {
+		return false
+	}
+	if tc.Want == "" {
+		return true
+	}
+	cs, err := parseConstraints(tc.Want)
+	if err != nil {
+		return false
+	}
+	for _, c := range cs {
+		if !c.allows(have) {
+			return false
+		}
+	}
+	return true
+}
+
+// Lock sets tc's version and adds sums, the sha256 of the archive by
+// os_arch, as fetching or the lock file found them. A new version drops
+// the sums of the old one.
+func (tc *Toolchain) Lock(version string, sums map[string]string) error {
+	if tc.Pinned {
+		return fmt.Errorf("toolchain %q gives its own sha256", tc.Name)
+	}
+	if version != tc.Version {
+		if !tc.Allows(version) {
+			return fmt.Errorf("toolchain %q can't be version %q: it wants %q", tc.Name, version, tc.Want)
+		}
+		tc.Version, tc.SHA256s = version, nil
+	}
+	merged := map[string]string{}
+	for k, v := range tc.SHA256s {
+		merged[k] = v
+	}
+	for k, v := range sums {
+		merged[k] = v
+	}
+	tc.SHA256s = merged
+	if diags := tc.eval(); diags.HasErrors() {
+		return diags
+	}
+	return nil
+}
+
+// Unlock forgets what the lock or fetching picked, so it's picked again:
+// the sums, and the version when tc picks one.
+func (tc *Toolchain) Unlock() {
+	if tc.Pinned {
+		return
+	}
+	tc.SHA256s = nil
+	if tc.picks {
+		tc.Version = ""
+	}
+	tc.eval()
+}
+
+// CompareVersions compares two versions like 1.26.3, -1, 0 or 1. One
+// that isn't a version sorts first.
+func CompareVersions(a, b string) int {
+	va, _ := parseParts(a)
+	vb, _ := parseParts(b)
+	return va.cmp(vb)
+}
+
+// evalSHA256 reads a map of os_arch to hex sha256.
+func evalSHA256(a *hclsyntax.Attribute, ctx *hcl.EvalContext) (map[string]string, hcl.Diagnostics) {
 	v, diags := a.Expr.Value(ctx)
 	if diags.HasErrors() || !known(v) || v.IsNull() {
-		return "", diags
+		return nil, diags
 	}
 	mv, err := convert.Convert(v, cty.Map(cty.String))
 	if err != nil {
-		return "", append(diags, errorAt(a.Expr.Range(), "Incorrect argument type", "sha256 has to be a map of os_arch to the archive's sha256, like { linux_amd64 = \"...\" }."))
+		return nil, append(diags, errorAt(a.Expr.Range(), "Incorrect argument type", "sha256 has to be a map of os_arch to the archive's sha256, like { linux_amd64 = \"...\" }."))
 	}
 	m := map[string]string{}
 	for k, e := range mv.AsValueMap() {
 		if e.IsNull() {
-			return "", append(diags, errorAt(a.Expr.Range(), "Incorrect argument value", "sha256.%s can't be null.", k))
+			return nil, append(diags, errorAt(a.Expr.Range(), "Incorrect argument value", "sha256.%s can't be null.", k))
 		}
 		s := e.AsString()
 		if b, err := hex.DecodeString(s); err != nil || len(b) != 32 {
-			return "", append(diags, errorAt(a.Expr.Range(), "Invalid sha256", "sha256.%s: %q isn't 64 hex digits.", k, s))
+			return nil, append(diags, errorAt(a.Expr.Range(), "Invalid sha256", "sha256.%s: %q isn't 64 hex digits.", k, s))
 		}
 		m[k] = s
 	}
-	return m[Platform()], diags
+	return m, diags
 }
 
 // checkToolchains checks that every name in names is a declared

@@ -45,6 +45,12 @@ shared/
   proto/BUILD.hcl       package @shared//proto
 ```
 
+A Git repository without an `everything.hcl` gets one at its root the
+first time any command runs in it (`everything init [dir]` writes one
+anywhere): `required_version` for the running everything's minor
+version and, when there's Go code, `toolchain "go"` at the newest Go
+release, with its sums in `everything.hcl.lock`.
+
 `examples/` has this one. A directory with a `BUILD.hcl` or Go targets
 (see [Inferred targets](#inferred-targets)) is a package and owns the
 files under it down to the next package. Directories starting with a
@@ -64,18 +70,14 @@ repo "shared" {
 }
 
 toolchain "go" {
-  version = "1.26.12"
-  sha256 = {
-    darwin_arm64 = "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d"
-    linux_amd64  = "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
-  }
+  version = "~> 1.26.0"        # the newest 1.26.x; sums in the lock
 }
 
 toolchain "node" {
   version = "22.12.0"
   url     = "https://nodejs.org/dist/v${version}/node-v${version}-${os}-${replace(arch, "amd64", "x64")}.tar.gz"
-  sha256  = { linux_amd64 = "..." }
   strip   = "node-v${version}-${os}-${replace(arch, "amd64", "x64")}"
+  sha256  = { linux_amd64 = "..." }  # optional; the lock leaves it alone
 }
 
 rule "go_binary" {
@@ -108,19 +110,45 @@ A `toolchain` is an archive (`.tar.gz`, `.tar` or `.zip`) actions run
 tools from. `url` can use `${version}`, `${os}` and `${arch}` (Go's
 names: `darwin`, `linux`, `amd64`, `arm64`). `sha256` maps `os_arch` to
 the archive's sha256, and a platform without one can't build with it.
-`strip` is the directory in the archive its files are in, `path` the
+Without `sha256` the sums go in the lock instead (below). `strip` is the directory in the archive its files are in, `path` the
 directories under that to put on `PATH` (`["bin"]` by default), `env`
 what its actions get, and `caches` variables naming a directory each,
 shared by its actions and outside their key. The archive is fetched once
 into the cache, checked and unpacked read-only.
 
-One named `go` needs only `version`: its `url` is go.dev's, `strip` is
+One named `go` needs nothing else: its `url` is go.dev's, `strip` is
 `go`, `caches` is `GOCACHE`, and its `env` turns off cgo, the network
 (`GOPROXY=off`), toolchain switching, `go.work`, the Go env file and
 VCS stamping (`GOFLAGS=-mod=readonly -buildvcs=false`). The modules in
 each `go_module`'s `go.sum` are downloaded before any action runs, with the network and the host's
 `GOPROXY`, into a module cache actions can only read; `go` checks them
-against `go.sum`.
+against `go.sum`. Its `version` can be a constraint, as in
+`required_version`, or left out for the newest: the newest stable
+release it allows is picked from go.dev. Every other toolchain takes
+one exact version.
+
+### everything.hcl.lock
+
+```hcl
+toolchain "go" {
+  version = "1.26.12"
+  sha256 = {
+    darwin_arm64 = "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d"
+    linux_amd64  = "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
+  }
+}
+```
+
+The lock, beside the workspace's `everything.hcl`, holds what was picked
+for its toolchains without a `sha256` of their own: go's version and
+go.dev's sums of its archives for macOS and Linux on arm64 and amd64,
+and for any other toolchain the sum of each platform's archive the first
+time it's fetched there. `build`, `test`, `fetch` and `lock` write it
+when they pick something; keep it in version control, so every machine
+builds with the same archives. An entry the block no longer allows (its
+version changed) is picked again. An archive that no longer matches its
+locked sum is refused; `everything lock -upgrade` picks everything
+again: the newest go versions allowed, other archives summed again.
 
 ### BUILD.hcl
 
@@ -349,6 +377,8 @@ everything fetch   patterns
 everything build   [-j n] [-k] [-sandbox=false] patterns
 everything test    [-j n] [-k] [-sandbox=false] patterns
 everything clean   [-cache]
+everything init    [dir]
+everything lock    [-upgrade]
 ```
 
 `deps` lists what the targets need, directly or not; `rdeps` what needs
@@ -358,14 +388,18 @@ everything they depend on, as Graphviz (`| dot -Tsvg`) or JSON with
 each edge's kind (`dep`, `src` or `tool`). `targets -o json` prints
 targets with their files, refs, command and the line that defines them.
 `fetch` gets what the targets' actions need from the network, as
-`build` would first, and prints each toolchain's directory.
+`build` would first, and prints each toolchain's directory. `init`
+writes an `everything.hcl` as a new repo gets one. `lock` picks what
+every toolchain needs into `everything.hcl.lock` and prints their
+versions.
 
 Every command loads the whole workspace first, and stops on any error:
 an unknown kind, a missing file, a dangling label or a cycle, each
 printed with its line.
 
 `-w dir` picks the workspace (also `$EVERYTHING_WORKSPACE`), otherwise
-it's the nearest `everything.hcl` at or above the working directory.
+it's the nearest `everything.hcl` at or above the working directory, or
+without one the Git repository's root, which gets one.
 `-C dir` runs as if started there.
 
 ## Development

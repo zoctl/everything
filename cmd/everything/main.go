@@ -38,6 +38,8 @@ Commands:
   build     run the actions the patterns' targets need, from the cache when it can
   test      build, then run the patterns' tests
   clean     remove the workspace's .everything (and with -cache, the cache)
+  init      write an everything.hcl for a repo, with the toolchains it needs
+  lock      pick the toolchains' versions and sums into everything.hcl.lock
   version   print the version
 
 Patterns:
@@ -51,7 +53,8 @@ Environment:
 
 Flags:
   -w dir   the workspace (default $EVERYTHING_WORKSPACE, else the nearest
-           everything.hcl at or above the working directory)
+           everything.hcl at or above the working directory, else the
+           Git repository's root, which gets one as init writes)
   -C dir   run as if started in dir
 
 Run everything <command> -h for a command's flags.
@@ -119,6 +122,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return a.build(rest, true)
 	case "clean":
 		return a.clean(rest)
+	case "init":
+		return a.init(rest)
+	case "lock":
+		return a.lock(rest)
 	case "version":
 		fmt.Fprintln(stdout, "everything", version)
 		return 0
@@ -171,29 +178,38 @@ func flagExit(err error) int {
 }
 
 // root returns the workspace's directory, printing why when there's none.
-func (a *app) root() (string, bool) {
-	if a.workspace != "" {
-		return a.workspace, true
+// With create, a workspace without an everything.hcl gets one: the -w
+// directory, else the nearest Git repository's root.
+func (a *app) root(create bool) (string, bool) {
+	dir := a.workspace
+	if dir == "" {
+		root, err := build.Find(a.cwd)
+		if err == nil {
+			return root, true
+		}
+		repo, ok := gitRoot(a.cwd)
+		if !create || !ok {
+			fmt.Fprintf(a.stderr, "everything: %v; everything init makes one\n", err)
+			return "", false
+		}
+		dir = repo
+	} else if !create || fileExists(filepath.Join(dir, build.ConfigFile)) {
+		return dir, true
 	}
-	root, err := build.Find(a.cwd)
-	if err != nil {
+	if err := a.initConfig(dir); err != nil {
 		fmt.Fprintln(a.stderr, "everything:", err)
 		return "", false
 	}
-	return root, true
+	return dir, true
 }
 
 // load reads the workspace and checks its graph, printing what's wrong.
 func (a *app) load() (*build.Workspace, *graph.Graph, bool) {
-	root, ok := a.root()
+	root, ok := a.root(true)
 	if !ok {
 		return nil, nil, false
 	}
-	infer := gen.Infer
-	if dir, err := cacheDir(); err == nil {
-		infer = gen.CachedInfer(dir)
-	}
-	w, diags := build.LoadWith(root, infer)
+	w, diags := build.LoadWith(root, inferrer())
 	if !a.warned {
 		for _, warn := range w.Warnings {
 			fmt.Fprintln(a.stderr, "everything: warning:", a.rel(w.Root, warn))
@@ -426,7 +442,7 @@ workspace and checks it.`)
 	if err != nil {
 		return flagExit(err)
 	}
-	root, ok := a.root()
+	root, ok := a.root(true)
 	if !ok {
 		return 1
 	}

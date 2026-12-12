@@ -126,8 +126,11 @@ modules are fetched first, as everything fetch does.`
 	return 0
 }
 
+// goReleases is the index go versions are picked from, "" for go.dev's.
+var goReleases = ""
+
 func (a *app) fetcher(dir string) *fetch.Fetcher {
-	return &fetch.Fetcher{Dir: dir, Log: func(format string, args ...any) {
+	return &fetch.Fetcher{Dir: dir, GoReleases: goReleases, Log: func(format string, args ...any) {
 		fmt.Fprintf(a.stderr, format+"\n", args...)
 	}}
 }
@@ -274,7 +277,7 @@ func (a *app) clean(args []string) int {
 		fs.Usage()
 		return 2
 	}
-	root, ok := a.root()
+	root, ok := a.root(false)
 	if !ok {
 		return 1
 	}

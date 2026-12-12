@@ -257,7 +257,12 @@ func TestErrors(t *testing.T) {
 		{"missing repo", map[string]string{"everything.hcl": `repo "x" { path = "nope" }`}, []string{"Missing repo", `repo "x"`}},
 		{"rule shadows builtin", map[string]string{"everything.hcl": `rule "genrule" {}`}, []string{"is a built-in kind"}},
 		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule and toolchain blocks"}},
-		{"toolchain without sha256", map[string]string{"everything.hcl": `toolchain "go" { version = "1.26.0" }`}, []string{`toolchain "go" needs sha256`}},
+		{"constraint on another toolchain", map[string]string{"everything.hcl": `toolchain "node" {
+  version = "~> 22.0"
+  url     = "https://example.com/node.tar.gz"
+}`}, []string{`toolchain "node" needs an exact version`}},
+		{"bad go constraint", map[string]string{"everything.hcl": `toolchain "go" { version = "~> 1" }`}, []string{`needs a minor version`}},
+		{"bad lock", map[string]string{"everything.hcl": `toolchain "go" {}`, "everything.hcl.lock": `go "x" {}`}, []string{`toolchain "name" { version, sha256 } blocks only`}},
 		{"toolchain without url", map[string]string{"everything.hcl": `toolchain "node" { sha256 = {} }`}, []string{`toolchain "node" needs a url`}},
 		{"bad sha256", map[string]string{"everything.hcl": `toolchain "go" {
   version = "1"

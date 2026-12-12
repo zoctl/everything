@@ -348,3 +348,62 @@ test "late" {
 		}
 	}
 }
+
+func TestInit(t *testing.T) {
+	dir := t.TempDir()
+	var files []string
+	for _, p := range append(fetch.LockPlatforms, build.Platform()) {
+		goos, arch, _ := strings.Cut(p, "_")
+		files = append(files, fmt.Sprintf(`{"os":%q,"arch":%q,"kind":"archive","sha256":"%x"}`, goos, arch, sha256.Sum256([]byte(p))))
+	}
+	index := filepath.Join(dir, "releases.json")
+	os.WriteFile(index, []byte(`[{"version":"go1.27rc1","stable":false,"files":[]},
+{"version":"go1.26.3","stable":true,"files":[`+strings.Join(files, ",")+`]},
+{"version":"go1.26.10","stable":true,"files":[`+strings.Join(files, ",")+`]}]`), 0o644)
+	defer func(s string) { goReleases = s }(goReleases)
+	goReleases = "file://" + index
+
+	// Outside a Git repository there's nowhere to write one.
+	plain := filepath.Join(dir, "plain")
+	os.MkdirAll(plain, 0o755)
+	if _, errs, code := everything(t, "-C", plain, "targets"); code != 1 || !strings.Contains(errs, "everything init makes one") {
+		t.Errorf("targets outside a repo = %d, stderr %q", code, errs)
+	}
+
+	// A Git repository gets one at its root, with go when there's Go.
+	repo := filepath.Join(dir, "repo")
+	for name, body := range map[string]string{
+		".git/HEAD": "ref: refs/heads/main\n",
+		"go.mod":    "module example.com/x\n\ngo 1.26\n",
+		"a/a.go":    "package a\n",
+	} {
+		os.MkdirAll(filepath.Join(repo, filepath.Dir(name)), 0o755)
+		os.WriteFile(filepath.Join(repo, name), []byte(body), 0o644)
+	}
+	out, errs, code := everything(t, "-C", filepath.Join(repo, "a"), "targets")
+	if code != 0 || out != "//:go_mod\n//a:a\n" || !strings.Contains(errs, "wrote "+filepath.Join(repo, "everything.hcl")) {
+		t.Fatalf("targets in a new repo = %d %q, stderr %q", code, out, errs)
+	}
+	cfg, _ := os.ReadFile(filepath.Join(repo, "everything.hcl"))
+	if !strings.Contains(string(cfg), "toolchain \"go\" {\n  version = \"1.26.10\"\n}\n") {
+		t.Errorf("everything.hcl:\n%s", cfg)
+	}
+	lock, _ := os.ReadFile(filepath.Join(repo, "everything.hcl.lock"))
+	if !strings.Contains(string(lock), fmt.Sprintf("%x", sha256.Sum256([]byte(build.Platform())))) {
+		t.Errorf("everything.hcl.lock:\n%s", lock)
+	}
+	if out, errs, code := everything(t, "-C", repo, "lock"); code != 0 || out != "go 1.26.10\n" {
+		t.Errorf("lock = %d %q, stderr %q", code, out, errs)
+	}
+	if _, errs, code := everything(t, "-C", repo, "init"); code != 1 || !strings.Contains(errs, "already has an everything.hcl") {
+		t.Errorf("init again = %d, stderr %q", code, errs)
+	}
+
+	// Without Go there's nothing to pick.
+	if _, errs, code := everything(t, "init", plain); code != 0 || !strings.Contains(errs, "wrote") {
+		t.Errorf("init plain = %d, stderr %q", code, errs)
+	}
+	if cfg, _ := os.ReadFile(filepath.Join(plain, "everything.hcl")); strings.Contains(string(cfg), "toolchain \"") || strings.Contains(string(cfg), "lock") {
+		t.Errorf("plain everything.hcl:\n%s", cfg)
+	}
+}

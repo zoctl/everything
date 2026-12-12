@@ -38,6 +38,17 @@ func checkVersion(a *hclsyntax.Attribute, ctx *hcl.EvalContext) hcl.Diagnostics 
 	return nil
 }
 
+// RequiredVersion is the required_version a new everything.hcl gets:
+// "~> major.minor" of the running everything, "" when it has no
+// version.
+func RequiredVersion() string {
+	v, ok := parseVersion(Version)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("~> %d.%d", v[0], v[1])
+}
+
 type version [3]int
 
 func (v version) cmp(o version) int {

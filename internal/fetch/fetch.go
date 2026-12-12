@@ -35,11 +35,15 @@ import (
 type Fetcher struct {
 	Dir    string       // the cache directory
 	Client *http.Client // nil for one that also reads file:// URLs
+	// GoReleases is the index of Go releases go versions are picked
+	// from, "" for go.dev's.
+	GoReleases string
 	// Log hears what's being fetched, one line at a time.
 	Log func(format string, args ...any)
 
-	mu   sync.Mutex
-	done map[string]bool
+	mu       sync.Mutex
+	done     map[string]bool
+	releases []goRelease
 }
 
 // A Toolchain is a toolchain as actions get it.
@@ -116,12 +120,18 @@ func (f *Fetcher) All(ctx context.Context, w *build.Workspace, g *graph.Graph, r
 		}
 	}
 	sort.Strings(names)
+	if err := f.Pick(ctx, w, names); err != nil {
+		return nil, err
+	}
 	for _, n := range names {
 		tc, err := f.Toolchain(ctx, w.Toolchains[n])
 		if err != nil {
 			return nil, err
 		}
 		tools.Toolchains[n] = tc
+	}
+	if err := f.writeLock(w); err != nil {
+		return nil, err
 	}
 	goTC := tools.Toolchains["go"]
 	if goTC == nil {
@@ -141,26 +151,39 @@ func (f *Fetcher) All(ctx context.Context, w *build.Workspace, g *graph.Graph, r
 	return tools, nil
 }
 
-// Toolchain fetches and unpacks tc's archive, once per cache.
+// Toolchain fetches and unpacks tc's archive, once per cache. One
+// without a sha256 for this platform yet, from its block or the lock, is
+// downloaded to find it, and tc keeps it for the lock.
 func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchain, error) {
-	if tc.SHA256 == "" {
+	if tc.SHA256 == "" && tc.Pinned {
 		return nil, fmt.Errorf("toolchain %q has no sha256 for %s, this platform; add %s = \"...\" to its sha256", tc.Name, tc.Platform, tc.Platform)
 	}
-	dir := filepath.Join(f.Dir, "toolchains", tc.SHA256)
+	if tc.URL == "" {
+		return nil, fmt.Errorf("toolchain %q has no version picked yet; everything lock picks one", tc.Name)
+	}
+	sum := tc.SHA256
+	if sum == "" || !exists(filepath.Join(f.Dir, "toolchains", sum)) {
+		got, err := f.unpackURL(ctx, tc)
+		if err != nil {
+			return nil, fmt.Errorf("toolchain %q: %w", tc.Name, err)
+		}
+		if sum == "" {
+			if err := tc.Lock(tc.Version, map[string]string{tc.Platform: got}); err != nil {
+				return nil, err
+			}
+		}
+		sum = got
+	}
+	dir := filepath.Join(f.Dir, "toolchains", sum)
 	out := &Toolchain{
 		Toolchain: tc,
 		Dir:       dir,
 		Root:      filepath.Join(dir, filepath.FromSlash(tc.Strip)),
-		cacheDir:  filepath.Join(f.Dir, "caches", tc.SHA256),
-		Key:       fmt.Sprintf("sha256:%s strip:%s path:%s", tc.SHA256, tc.Strip, strings.Join(tc.Path, ":")),
+		cacheDir:  filepath.Join(f.Dir, "caches", sum),
+		Key:       fmt.Sprintf("sha256:%s strip:%s path:%s", sum, tc.Strip, strings.Join(tc.Path, ":")),
 	}
 	for _, p := range tc.Path {
 		out.Dirs = append(out.Dirs, filepath.Join(out.Root, filepath.FromSlash(p)))
-	}
-	if _, err := os.Stat(dir); err != nil {
-		if err := f.unpackURL(ctx, tc, dir); err != nil {
-			return nil, fmt.Errorf("toolchain %q: %w", tc.Name, err)
-		}
 	}
 	if fi, err := os.Stat(out.Root); err != nil || !fi.IsDir() {
 		return nil, fmt.Errorf("toolchain %q: its archive has no directory %s to strip", tc.Name, tc.Strip)
@@ -173,59 +196,74 @@ func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchai
 	return out, nil
 }
 
-// unpackURL downloads tc's archive, checks it and unpacks it into dir.
-func (f *Fetcher) unpackURL(ctx context.Context, tc *build.Toolchain, dir string) error {
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// unpackURL downloads tc's archive, checks it against tc.SHA256 when
+// there's one, and unpacks it into the cache's toolchains/<sha256>,
+// returning the sha256.
+func (f *Fetcher) unpackURL(ctx context.Context, tc *build.Toolchain) (string, error) {
 	tmpDir := filepath.Join(f.Dir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	f.log("fetch %s", tc.URL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tc.URL, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	resp, err := f.client().Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s", tc.URL, resp.Status)
+		return "", fmt.Errorf("%s: %s", tc.URL, resp.Status)
 	}
 	archive, err := os.CreateTemp(tmpDir, "archive")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.Remove(archive.Name())
 	defer archive.Close()
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(archive, h), resp.Body); err != nil {
-		return fmt.Errorf("%s: %w", tc.URL, err)
+		return "", fmt.Errorf("%s: %w", tc.URL, err)
 	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != tc.SHA256 {
-		return fmt.Errorf("%s has sha256 %s, not the %s its toolchain block says", tc.URL, got, tc.SHA256)
+	got := hex.EncodeToString(h.Sum(nil))
+	if tc.SHA256 != "" && got != tc.SHA256 {
+		if tc.Pinned {
+			return "", fmt.Errorf("%s has sha256 %s, not the %s its toolchain block says", tc.URL, got, tc.SHA256)
+		}
+		return "", fmt.Errorf("%s has sha256 %s, not the %s %s says; if the archive changed on purpose, everything lock -upgrade takes the new one", tc.URL, got, tc.SHA256, build.LockFile)
+	}
+	dir := filepath.Join(f.Dir, "toolchains", got)
+	if exists(dir) {
+		return got, nil
 	}
 	tmp, err := os.MkdirTemp(tmpDir, "toolchain")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer RemoveAll(tmp)
 	if err := unpack(archive, tmp); err != nil {
-		return fmt.Errorf("%s: %w", tc.URL, err)
+		return "", fmt.Errorf("%s: %w", tc.URL, err)
 	}
 	if err := readOnly(tmp); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-		return err
+		return "", err
 	}
 	if err := os.Rename(tmp, dir); err != nil {
-		if _, serr := os.Stat(dir); serr == nil {
-			return nil // another build unpacked it first
+		if exists(dir) {
+			return got, nil // another build unpacked it first
 		}
-		return err
+		return "", err
 	}
-	return os.Chmod(dir, 0o555)
+	return got, os.Chmod(dir, 0o555)
 }
 
 // unpack unpacks a .tar.gz, .tar or .zip into dir, by its first bytes.
