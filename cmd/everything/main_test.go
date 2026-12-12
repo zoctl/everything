@@ -192,21 +192,28 @@ func TestGen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Without a BUILD.hcl, the targets are inferred.
+	if out, errs, code := everything(t, "-C", dir, "targets", "-o", "kind"); code != 0 || out != "go_module //:go_mod\ngo_library //a:a\ngo_binary //cmd/x:x\n" {
+		t.Errorf("targets = %d %q, stderr %q", code, out, errs)
+	}
+	if out, _, code := everything(t, "-C", dir, "deps", "//cmd/x"); code != 0 || out != "//:go_mod\n//a:a\n" {
+		t.Errorf("deps //cmd/x = %d %q", code, out)
+	}
+	// gen writes them out for those who want the files.
 	if out, errs, code := everything(t, "-C", dir, "gen", "-check"); code != 1 || out != "stale  BUILD.hcl\nstale  a/BUILD.hcl\nstale  cmd/x/BUILD.hcl\n" {
 		t.Errorf("gen -check = %d %q, stderr %q", code, out, errs)
 	}
-	// Only a: its go_mod dep dangles until the root's BUILD.hcl is written.
-	if out, errs, code := everything(t, "-C", filepath.Join(dir, "a"), "gen", "."); code != 1 || out != "new    a/BUILD.hcl\n" || !strings.Contains(errs, "//a:a refers to //:go_mod, but // has no targets") {
+	if out, errs, code := everything(t, "-C", filepath.Join(dir, "a"), "gen", "."); code != 0 || out != "new    a/BUILD.hcl\n" {
 		t.Errorf("gen . = %d %q, stderr %q", code, out, errs)
 	}
 	if out, errs, code := everything(t, "-C", dir, "gen"); code != 0 || out != "new    BUILD.hcl\nnew    cmd/x/BUILD.hcl\n" {
 		t.Errorf("gen = %d %q, stderr %q", code, out, errs)
 	}
-	if out, _, code := everything(t, "-C", dir, "deps", "//cmd/x"); code != 0 || out != "//:go_mod\n//a:a\n" {
-		t.Errorf("deps //cmd/x = %d %q", code, out)
-	}
 	if out, errs, code := everything(t, "-C", dir, "gen", "-check"); code != 0 || out != "" {
 		t.Errorf("gen -check after gen = %d %q, stderr %q", code, out, errs)
+	}
+	for _, f := range []string{"BUILD.hcl", "a/BUILD.hcl", "cmd/x/BUILD.hcl"} {
+		os.Remove(filepath.Join(dir, f))
 	}
 
 	// What gen wrote builds and tests with the Go kinds' own cmds and a
@@ -230,7 +237,6 @@ func TestGen(t *testing.T) {
 		t.Errorf(".everything/.gitignore = %q", b)
 	}
 	os.WriteFile(filepath.Join(dir, "a", "a_test.go"), []byte("package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n"), 0o644)
-	everything(t, "-C", dir, "gen")
 	out, errs, code = everything(t, "-C", dir, "test", "-sandbox=false", "//...")
 	// Nothing is cached without the sandbox.
 	if code != 0 || !strings.HasPrefix(out, "PASS   //a:a_test ") || !strings.Contains(errs, "0 cached; 1 test: 1 passed") {

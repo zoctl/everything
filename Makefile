@@ -50,7 +50,7 @@ dist:
 examples: build
 	bin/everything -w examples/monorepo targets -o kind
 	bin/everything -w examples/monorepo path //app:server @shared//proto:api
-	bin/everything -w examples/go gen -check
+	bin/everything -w examples/go targets -o kind
 	bin/everything -w examples/go deps //cmd/hello
 	EVERYTHING_CACHE=$(CURDIR)/build/.cache bin/everything -w examples/go test //...
 

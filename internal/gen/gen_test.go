@@ -213,6 +213,7 @@ func TestGenUpdates(t *testing.T) {
 	os.Remove(filepath.Join(root, "store/linux.go"))
 	os.RemoveAll(filepath.Join(dir, "lib/greet"))
 	write(t, dir, map[string]string{
+		"main/everything.hcl":  "infer = false\n\nrepo \"lib\" {\n  path = \"../lib\"\n}\n",
 		"main/cmd/app/main.go": "package main\n\nfunc main() {}\n",
 		"main/cmd/app/BUILD.hcl": `# The app.
 go_binary "app" {
@@ -271,10 +272,54 @@ go_test "custom" {
 	}
 }
 
+// With inferred targets, gen keeps what a BUILD.hcl adds and takes
+// nothing away, and says nothing changed the second time.
+func TestGenAdds(t *testing.T) {
+	dir := tempDir(t)
+	write(t, dir, map[string]string{
+		"everything.hcl":    "",
+		"go.mod":            "module example.com/x\n",
+		"a/a.go":            "package a\n",
+		"a/a_test.go":       "package a\n",
+		"a/testdata/x":      "",
+		"deploy/agent.yaml": "",
+		"a/BUILD.hcl":       "go_test \"a_test\" {\n  srcs = [\"//deploy:agent.yaml\"]\n  deps = [\"//b\"]\n}\n\ngo_library \"gone\" {\n  srcs = [\"a.go\"]\n}\n",
+		"b/b.go":            "package b\n",
+	})
+	gen(t, dir)
+	want := `go_test "a_test" {
+  srcs = concat([
+    "//deploy:agent.yaml",
+    "a_test.go",
+  ], glob(["testdata/**"]))
+  deps = [
+    ":a",
+    "//:go_mod",
+    "//b",
+  ]
+}
+
+go_library "gone" {
+  srcs = ["a.go"]
+}
+
+go_library "a" {
+  srcs = ["a.go"]
+  deps = ["//:go_mod"]
+}
+`
+	if got := read(t, filepath.Join(dir, "a/BUILD.hcl")); got != want {
+		t.Errorf("a/BUILD.hcl:\n%s\nwant:\n%s", got, want)
+	}
+	if res := gen(t, dir); len(res.Changes) != 0 {
+		t.Errorf("second gen changes %+v", res.Changes)
+	}
+}
+
 func TestGenRemovesEmptyFile(t *testing.T) {
 	dir := tempDir(t)
 	write(t, dir, map[string]string{
-		"everything.hcl": "",
+		"everything.hcl": "infer = false\n",
 		"go.mod":         "module example.com/x\n",
 		"a/a.go":         "package a\n",
 	})

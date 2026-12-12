@@ -1,4 +1,5 @@
-# A Go module. everything gen wrote the BUILD.hcl files.
+# A Go module with no BUILD.hcl: its targets are inferred from go.mod
+# and the Go files.
 
 # The Go its actions build with, from go.dev, whatever the machine has.
 toolchain "go" {

@@ -1,8 +1,9 @@
-// Package gen writes BUILD.hcl targets from the source tree, the way
-// Gazelle does for Bazel: a go_module per go.mod, a go_library or
-// go_binary per Go package and a go_test for its tests, with deps from
-// the imports. Imports of packages in any of the workspace's repos turn
-// into labels; the rest come through the module's go.mod.
+// Package gen works out targets from the source tree, the way Gazelle
+// does for Bazel: a go_module per go.mod, a go_library or go_binary per
+// Go package and a go_test for its tests, with deps from the imports.
+// Imports of packages in any of the workspace's repos turn into labels;
+// the rest come through the module's go.mod. Infer hands them to the
+// loader; Run writes them into BUILD.hcl files.
 package gen
 
 import (
@@ -29,13 +30,7 @@ var Kinds = map[string]bool{
 }
 
 // A Rule is a target gen wants in a package.
-type Rule struct {
-	Kind  string
-	Name  string
-	Srcs  []string // files and labels, as written
-	Globs []string // glob patterns added to Srcs
-	Deps  []string // labels, as written
-}
+type Rule = build.Inferred
 
 // A Change is one BUILD.hcl gen would write or remove.
 type Change struct {
@@ -58,41 +53,45 @@ type Options struct {
 	Dirs []string
 }
 
-// Run reads the workspace's config and source tree and works out the
-// BUILD.hcl changes. It writes nothing: Apply does.
-func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics) {
-	w, diags := build.LoadConfig(root)
-	if diags.HasErrors() {
-		return w, nil, diags
-	}
-	res := &Result{}
+// Infer works out the Go targets of every repo in w, by repo and package
+// directory: what the loader adds to the BUILD.hcl ones.
+func Infer(w *build.Workspace) (map[*build.Repo]map[string][]build.Inferred, error) {
+	want, _, _, err := infer(w)
+	return want, err
+}
+
+// infer is Infer, plus each repo's directories and what's odd about
+// the Go code.
+func infer(w *build.Workspace) (map[*build.Repo]map[string][]Rule, map[*build.Repo][]string, []string, error) {
 	type repoScan struct {
 		repo *build.Repo
-		dirs []string
 		mods []*goModule
 		pkgs []*goPkg
 	}
 	var scans []*repoScan
+	var warnings []string
+	allDirs := map[*build.Repo][]string{}
 	byImport := map[string]*goPkg{}
 	var allMods []*goModule
 	for _, r := range w.Repos {
 		dirs, err := w.Dirs(r)
 		if err != nil {
-			return w, nil, append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: "Can't read repo", Detail: err.Error()})
+			return nil, nil, nil, err
 		}
+		allDirs[r] = dirs
 		mods, pkgs, warns := scanGo(r, dirs)
-		res.Warnings = append(res.Warnings, warns...)
-		scans = append(scans, &repoScan{repo: r, dirs: dirs, mods: mods, pkgs: pkgs})
+		warnings = append(warnings, warns...)
+		scans = append(scans, &repoScan{repo: r, mods: mods, pkgs: pkgs})
 		allMods = append(allMods, mods...)
 		for _, p := range pkgs {
 			if prev := byImport[p.importPath]; prev != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("%s is in %s and %s; deps use the first", p.importPath, prev.label().PkgString(), p.label().PkgString()))
+				warnings = append(warnings, fmt.Sprintf("%s is in %s and %s; deps use the first", p.importPath, prev.label().PkgString(), p.label().PkgString()))
 				continue
 			}
 			byImport[p.importPath] = p
 		}
 	}
-
+	all := map[*build.Repo]map[string][]Rule{}
 	for _, s := range scans {
 		want := map[string][]Rule{}
 		for _, m := range s.mods {
@@ -105,10 +104,35 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 		for _, p := range s.pkgs {
 			rules, warns := goRules(p, byImport, allMods)
 			want[p.dir] = append(want[p.dir], rules...)
-			res.Warnings = append(res.Warnings, warns...)
+			warnings = append(warnings, warns...)
 		}
-		for _, dir := range s.dirs {
-			abs := filepath.Join(s.repo.Dir, filepath.FromSlash(dir))
+		all[s.repo] = want
+	}
+	return all, allDirs, warnings, nil
+}
+
+// Run reads the workspace's config and source tree and works out the
+// BUILD.hcl changes. It writes nothing: Apply does.
+//
+// In a repo that infers its targets (the default), the BUILD.hcl files
+// gen writes hold what the loader sees: a Go target already there keeps
+// its srcs and deps and gains the inferred ones, and nothing goes. With
+// infer = false, gen owns the Go targets' srcs and deps, and removes the
+// targets it no longer finds.
+func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics) {
+	w, diags := build.LoadConfig(root)
+	if diags.HasErrors() {
+		return w, nil, diags
+	}
+	all, allDirs, warnings, err := infer(w)
+	if err != nil {
+		return w, nil, append(diags, &hcl.Diagnostic{Severity: hcl.DiagError, Summary: "Can't read repo", Detail: err.Error()})
+	}
+	res := &Result{Warnings: warnings}
+	for _, r := range w.Repos {
+		want := all[r]
+		for _, dir := range allDirs[r] {
+			abs := filepath.Join(r.Dir, filepath.FromSlash(dir))
 			if !inDirs(abs, opts.Dirs) {
 				continue
 			}
@@ -124,7 +148,7 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 			if old == nil && len(want[dir]) == 0 {
 				continue
 			}
-			out, warns, err := merge(file, old, want[dir])
+			out, warns, err := merge(file, old, want[dir], r.Infer)
 			res.Warnings = append(res.Warnings, warns...)
 			if err != nil {
 				res.Warnings = append(res.Warnings, err.Error())

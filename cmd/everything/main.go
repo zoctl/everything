@@ -33,7 +33,7 @@ Commands:
   rdeps     list what depends on the patterns' targets, directly or not
   path      print the shortest dependency chain from one target to another
   graph     print the patterns' targets and everything they depend on
-  gen       write BUILD.hcl targets for the Go packages in the workspace
+  gen       write the inferred Go targets into BUILD.hcl files
   fetch     fetch the toolchains and Go modules the patterns' targets need
   build     run the actions the patterns' targets need, from the cache when it can
   test      build, then run the patterns' tests
@@ -187,7 +187,7 @@ func (a *app) load() (*build.Workspace, *graph.Graph, bool) {
 	if !ok {
 		return nil, nil, false
 	}
-	w, diags := build.Load(root)
+	w, diags := build.LoadWith(root, gen.Infer)
 	if diags.HasErrors() {
 		a.printDiags(w, diags)
 		return nil, nil, false
@@ -400,9 +400,12 @@ func (a *app) path(args []string) int {
 }
 
 func (a *app) gen(args []string) int {
-	fs := a.flags("gen", "[-check] [dirs]", `Writes go_module, go_library, go_binary and go_test targets into each
-package's BUILD.hcl from its go.mod and Go files, with deps from the
-imports, across every repo in the workspace. Other targets and comments
+	fs := a.flags("gen", "[-check] [dirs]", `Writes the go_module, go_library, go_binary and go_test targets the
+loader infers from go.mod and Go files into each package's BUILD.hcl,
+for anyone who wants them in the tree. Where a repo infers its targets,
+a Go target already there keeps its srcs and deps and gains the
+inferred ones; with infer = false in its everything.hcl, gen owns them
+and removes targets it no longer finds. Other targets and comments
 stay; "# keep" on a target or on its srcs or deps leaves it alone. With
 dirs, only BUILD.hcl files at or below them change. Then it loads the
 workspace and checks it.`)

@@ -30,7 +30,7 @@ const (
 	KindTest    = "test"    // runs cmd; it passes when cmd exits 0
 	KindGroup   = "group"   // names srcs and deps, runs nothing
 
-	// Go, as everything gen writes it. A rule block can give these
+	// Go, usually inferred from the code. A rule block can give these
 	// defaults.
 	KindGoModule  = "go_module"  // go.mod and go.sum
 	KindGoLibrary = "go_library" // a package
@@ -74,9 +74,12 @@ type Workspace struct {
 // A Repo is one source tree with its own labels: //pkg:name inside it,
 // @name//pkg:name from elsewhere.
 type Repo struct {
-	Name     string
-	Dir      string
-	Ignore   []string // directories to skip, slash paths from Dir
+	Name   string
+	Dir    string
+	Ignore []string // directories to skip, slash paths from Dir
+	// Infer is false when the repo's everything.hcl says infer = false:
+	// its targets are only the ones in its BUILD.hcl files.
+	Infer    bool
 	Rules    map[string]*Rule
 	Packages []string // sorted
 	Range    hcl.Range
@@ -131,19 +134,55 @@ func (w *Workspace) Repo(name string) *Repo {
 	return nil
 }
 
-// Load reads the workspace rooted at root. The workspace comes back even
-// with errors so the diagnostics can be printed with their source.
+// An Inferred is a target worked out from a package's sources rather
+// than written in its BUILD.hcl.
+type Inferred struct {
+	Kind  string
+	Name  string
+	Srcs  []string // files, relative to the package
+	Globs []string // glob patterns added to Srcs
+	Deps  []string // labels, relative to the package
+}
+
+// An Inferrer works out the targets of every repo in w, by repo and
+// then by package directory (a slash path from the repo root).
+type Inferrer func(w *Workspace) (map[*Repo]map[string][]Inferred, error)
+
+// Load reads the workspace rooted at root with only its BUILD.hcl
+// targets. The workspace comes back even with errors so the diagnostics
+// can be printed with their source.
 func Load(root string) (*Workspace, hcl.Diagnostics) {
+	return LoadWith(root, nil)
+}
+
+// LoadWith reads the workspace rooted at root, adding the targets infer
+// works out to those of each repo that doesn't say infer = false. A
+// BUILD.hcl target of the same name and kind as an inferred one adds to
+// it: srcs, deps and tools join the inferred ones, and the rest replaces
+// what the kind would default to. One of another kind replaces it.
+func LoadWith(root string, infer Inferrer) (*Workspace, hcl.Diagnostics) {
 	w, diags := LoadConfig(root)
 	if diags.HasErrors() {
 		return w, diags
 	}
+	var inferred map[*Repo]map[string][]Inferred
+	if infer != nil {
+		var err error
+		if inferred, err = infer(w); err != nil {
+			return w, append(diags, errorf("Can't infer targets", "%v", err))
+		}
+	}
 	for _, r := range w.Repos {
-		diags = append(diags, w.loadRepo(r)...)
+		var in map[string][]Inferred
+		if r.Infer {
+			in = inferred[r]
+		}
+		diags = append(diags, w.loadRepo(r, in)...)
 	}
 	sort.Slice(w.Targets, func(i, j int) bool {
 		return label.Compare(w.Targets[i].Label, w.Targets[j].Label) < 0
 	})
+	w.fileSrcs()
 	return w, diags
 }
 
@@ -209,6 +248,7 @@ type repoDecl struct {
 // own use as a workspace.
 func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics) {
 	r.Rules = map[string]*Rule{}
+	r.Infer = true
 	file := filepath.Join(r.Dir, ConfigFile)
 	src, err := os.ReadFile(file)
 	if err != nil {
@@ -224,6 +264,12 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 	body := f.Body.(*hclsyntax.Body)
 	ctx := &hcl.EvalContext{Functions: funcs()}
 	for _, a := range sortedAttrs(body) {
+		if a.Name == "infer" {
+			v, ds := evalBool(a, ctx)
+			diags = append(diags, ds...)
+			r.Infer = v
+			continue
+		}
 		if a.Name != "ignore" {
 			diags = append(diags, unsupportedAttr(a, ConfigFile))
 			continue

@@ -9,10 +9,10 @@ Starlark and no user code at load time.
 It works the same for one repo or several: a workspace is a main repo
 plus any others it names, each with its own labels.
 
-Today it loads build files, checks the graph, answers queries, writes
-the build files for Go code (`everything gen`), and builds and tests
-on this machine with a local cache. Remote caching and execution come
-next.
+Today it loads build files, works out Go targets from the code so Go
+packages need none, checks the graph, answers queries, and builds and
+tests on this machine with a local cache. Remote caching and execution
+come next.
 
 ## Install
 
@@ -45,15 +45,17 @@ shared/
   proto/BUILD.hcl       package @shared//proto
 ```
 
-`examples/` has this one. A directory with a `BUILD.hcl` is a package and
-owns the files under it down to the next package. Directories starting
-with a dot, the ones in `ignore`, and any with an `everything.hcl` of
-their own are skipped.
+`examples/` has this one. A directory with a `BUILD.hcl` or Go targets
+(see [Inferred targets](#inferred-targets)) is a package and owns the
+files under it down to the next package. Directories starting with a
+dot, the ones in `ignore`, and any with an `everything.hcl` of their own
+are skipped.
 
 ### everything.hcl
 
 ```hcl
 ignore = ["node_modules", "third_party/big"]
+infer  = false                  # only BUILD.hcl targets in this repo
 
 repo "shared" {
   path = "../shared"            # relative to this file, or absolute
@@ -87,7 +89,7 @@ rule "go_test" {
 ```
 
 `repo` and `toolchain` blocks only count in the workspace root. Each
-repo's own `everything.hcl` holds its rules and ignores, so a repo
+repo's own `everything.hcl` holds its rules, ignores and `infer`, so a repo
 reads the same whether it's the workspace or a dependency of one. A
 `rule` declares a kind of target: its `cmd`, `outs`, `tools`,
 `toolchains`, `env` and `tags` are defaults a target can override, and
@@ -139,13 +141,15 @@ test "server_test" {
 Each block is a target: its kind, then its name. The built-in kinds are
 `genrule` (needs `cmd` and `outs`), `test` (needs `cmd`), `group`
 (only `srcs`, `deps` and `tags`), and `go_module`, `go_library`,
-`go_binary` and `go_test`, which `everything gen` writes. A `rule`
+`go_binary` and `go_test`, which are usually inferred. A `rule`
 block can give the Go kinds defaults; every other kind comes from one.
 
 A target takes `srcs`, `deps`, `outs`, `tools`, `toolchains`, `cmd`,
 `env` and `tags`. In `srcs`, a label is another target whose outs are
-inputs, a file another target in the package makes refers to that
-target, and anything else has to be a file in the package. `deps` are
+inputs, or a file elsewhere in the repo when no target has that name
+(`//deploy:agent.yaml` is `deploy/agent.yaml`). A file another target
+in the package makes refers to that target, and anything else has to be
+a file in the package. `deps` are
 targets this one needs, `tools` are targets whose outs run during
 `cmd`, `toolchains` names `toolchain` blocks whose tools it runs.
 
@@ -159,28 +163,19 @@ Expressions can use `local.*`, `name` (the target's), `package`,
 `join`, `length`, `lower`, `replace`, `sort`, `split` and `upper`.
 `glob` stays inside the package, and one matching nothing is an error.
 
-## Generating BUILD.hcl
+## Inferred targets
 
-`everything gen` writes the targets for Go code, the way Gazelle does
-for Bazel, across every repo in the workspace:
+Go code needs no `BUILD.hcl`. Every time it loads, everything works out
+the Go targets from `go.mod` and the Go files across every repo in the
+workspace, the way Gazelle does for Bazel but without writing them
+down. `examples/go` has no `BUILD.hcl` at all; `everything targets -o
+kind` there shows what it sees:
 
-```hcl
-# greet/BUILD.hcl, from examples/go
-go_library "greet" {
-  srcs = [
-    "greet.go",
-    "greeting.txt",
-  ]
-  deps = ["//:go_mod"]
-}
-
-go_test "greet_test" {
-  srcs = concat(["greet_test.go"], glob(["testdata/**"]))
-  deps = [
-    ":greet",
-    "//:go_mod",
-  ]
-}
+```
+go_module //:go_mod
+go_binary //cmd/hello:hello
+go_library //greet:greet
+go_test //greet:greet_test
 ```
 
 Each `go.mod` gets a `go_module "go_mod"` with `go.mod` and `go.sum`.
@@ -200,12 +195,40 @@ imports need (the standard library, modules from the proxy) comes
 through `go_mod`. Like `go`, it skips `testdata`, `vendor` and
 directories starting with `_`.
 
-Running it again updates `srcs` and `deps`, adds what's new and drops
-Go targets whose packages are gone; a `BUILD.hcl` left empty goes
-too. Comments and every other target stay. A `# keep` comment above a
-target, or beside its `srcs` or `deps`, keeps gen's hands off it, and
-a Go target with more than `srcs` and `deps` (an `env`, say) is never
-removed: gen says so instead.
+A `BUILD.hcl` then only says what the code can't. A target there with
+the name and kind of an inferred one adds to it: its `srcs`, `deps` and
+`tools` join the inferred ones, and its `cmd`, `outs`, `env`, `tags`
+and `toolchains` replace the defaults. One of another kind takes the
+name instead. A test that reads a file outside its package:
+
+```hcl
+# internal/agent/BUILD.hcl
+go_test "agent_test" {
+  srcs = ["//deploy:agent.yaml"]
+}
+```
+
+What it costs: the graph depends on the code and on this version of
+everything, and isn't in code review. `infer = false` in a repo's
+`everything.hcl` turns it off there, and its targets are only those in
+its `BUILD.hcl` files.
+
+### Writing them down
+
+`everything gen` writes the inferred targets into `BUILD.hcl` files,
+for a repo that wants them in the tree (with `infer = false`) or for
+Bazel to read. Comments and every other target stay.
+
+Where a repo still infers, a Go target already in a file keeps its
+`srcs` and `deps` and gains the inferred ones, and nothing goes: the
+file says what the loader sees. With `infer = false`, gen owns the Go
+targets' `srcs` and `deps`: running it again updates them, adds what's
+new and drops Go targets whose packages are gone, and a `BUILD.hcl`
+left empty goes too. A `# keep` comment above a target, or beside its
+`srcs` or `deps`, keeps gen's hands off it, and a Go target with more
+than `srcs` and `deps` (an `env`, say) is never removed: gen says so
+instead. gen also prints what's odd about the Go code, like a directory
+with two packages, which loading leaves out quietly.
 
 ```
 everything gen               # the whole workspace

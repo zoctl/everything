@@ -136,8 +136,9 @@ func (t *tree) dirs() ([]string, error) {
 	return out, err
 }
 
-// loadRepo finds r's packages and loads them.
-func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
+// loadRepo finds r's packages, the directories with a BUILD.hcl or
+// inferred targets, and loads them.
+func (w *Workspace) loadRepo(r *Repo, inferred map[string][]Inferred) hcl.Diagnostics {
 	t := w.newTree(r)
 	var diags hcl.Diagnostics
 	dirs, err := t.dirs()
@@ -145,12 +146,12 @@ func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
 		return append(diags, errorf("Can't read repo", "%v", err))
 	}
 	for _, rel := range dirs {
-		file := filepath.Join(r.Dir, filepath.FromSlash(rel), BuildFile)
-		if _, err := os.Stat(file); err != nil {
+		dir := filepath.Join(r.Dir, filepath.FromSlash(rel))
+		if _, err := os.Stat(filepath.Join(dir, BuildFile)); err != nil && len(inferred[rel]) == 0 {
 			continue
 		}
 		if err := label.ValidPkg(rel); err != nil {
-			diags = append(diags, errorf("Invalid package", "%s: %v.", w.display(file), err))
+			diags = append(diags, errorf("Invalid package", "%s: %v.", w.display(dir), err))
 			continue
 		}
 		t.pkgs[rel] = true
@@ -158,7 +159,7 @@ func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
 	}
 	sort.Strings(r.Packages)
 	for _, pkg := range r.Packages {
-		diags = append(diags, w.loadPackage(t, pkg)...)
+		diags = append(diags, w.loadPackage(t, pkg, inferred[pkg])...)
 	}
 	return diags
 }
@@ -181,7 +182,7 @@ type pending struct {
 	refs   []Ref // deps and tools
 }
 
-func (w *Workspace) loadPackage(t *tree, pkg string) hcl.Diagnostics {
+func (w *Workspace) loadPackage(t *tree, pkg string, inferred []Inferred) hcl.Diagnostics {
 	pl := &pkgLoader{
 		w:   w,
 		t:   t,
@@ -189,15 +190,19 @@ func (w *Workspace) loadPackage(t *tree, pkg string) hcl.Diagnostics {
 		dir: filepath.Join(t.repo.Dir, filepath.FromSlash(pkg)),
 	}
 	file := filepath.Join(pl.dir, BuildFile)
+	body := &hclsyntax.Body{}
+	var diags hcl.Diagnostics
 	src, err := os.ReadFile(file)
-	if err != nil {
+	switch {
+	case err == nil:
+		var f *hcl.File
+		if f, diags = w.parser.ParseHCL(src, w.display(file)); diags.HasErrors() {
+			return diags
+		}
+		body = f.Body.(*hclsyntax.Body)
+	case !os.IsNotExist(err) || len(inferred) == 0:
 		return hcl.Diagnostics{errorf("Can't read "+BuildFile, "%v", err)}
 	}
-	f, diags := w.parser.ParseHCL(src, w.display(file))
-	if diags.HasErrors() {
-		return diags
-	}
-	body := f.Body.(*hclsyntax.Body)
 	for _, a := range sortedAttrs(body) {
 		diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "%s takes only blocks: locals and targets like genrule \"name\" { ... }.", BuildFile))
 	}
@@ -210,7 +215,7 @@ func (w *Workspace) loadPackage(t *tree, pkg string) hcl.Diagnostics {
 	locals, ds := pl.locals(localBlocks)
 	diags = append(diags, ds...)
 
-	byName := map[string]*Target{}
+	byName := map[string]*pending{}
 	var todo []*pending
 	for _, b := range body.Blocks {
 		if b.Type == "locals" {
@@ -222,10 +227,27 @@ func (w *Workspace) loadPackage(t *tree, pkg string) hcl.Diagnostics {
 			continue
 		}
 		if prev := byName[p.t.Label.Name]; prev != nil {
-			diags = append(diags, errorAt(b.LabelRanges[0], "Duplicate target", "%s is already defined at %s.", p.t.Label, where(prev.Range)))
+			diags = append(diags, errorAt(b.LabelRanges[0], "Duplicate target", "%s is already defined at %s.", p.t.Label, where(prev.t.Range)))
 			continue
 		}
-		byName[p.t.Label.Name] = p.t
+		byName[p.t.Label.Name] = p
+		todo = append(todo, p)
+	}
+	// Inferred targets join a BUILD.hcl one of the same name and kind,
+	// and give way to one of another kind.
+	for _, in := range inferred {
+		if label.ValidName(in.Name) != nil {
+			continue
+		}
+		if prev := byName[in.Name]; prev != nil {
+			if prev.t.Kind == in.Kind {
+				diags = append(diags, pl.addInferred(prev, in)...)
+			}
+			continue
+		}
+		p, ds := pl.inferred(in)
+		diags = append(diags, ds...)
+		byName[in.Name] = p
 		todo = append(todo, p)
 	}
 
@@ -409,20 +431,70 @@ func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl
 		}
 		diags = append(diags, ds...)
 	}
-	if rule != nil {
+	return p, append(diags, pl.defaults(p, set)...)
+}
+
+// defaults fills in what a target's attributes, set, leave out from its
+// rule and its kind, then checks it.
+func (pl *pkgLoader) defaults(p *pending, set map[string]bool) hcl.Diagnostics {
+	t := p.t
+	if rule := pl.t.repo.Rules[t.Kind]; rule != nil {
 		pl.applyRule(p, rule, set)
 	}
-	if def := goDefaults[kind]; def != nil {
+	if def := goDefaults[t.Kind]; def != nil {
 		pl.applyRule(p, def, set)
-		if kind == KindGoBinary && !set["outs"] {
-			t.Outs, set["outs"] = []string{name}, true
+		if t.Kind == KindGoBinary && !set["outs"] {
+			t.Outs, set["outs"] = []string{t.Label.Name}, true
 		}
 	}
-	diags = append(diags, checkKind(t, set)...)
+	diags := checkKind(t, set)
 	for i, o := range t.Outs {
 		t.Outs[i] = path.Join(pl.pkg.Pkg, o)
 	}
-	return p, diags
+	return diags
+}
+
+// inferred makes a target from an inferred one, with its rule's and
+// kind's defaults. Its range is its first src's, or the package
+// directory's, as there's no block.
+func (pl *pkgLoader) inferred(in Inferred) (*pending, hcl.Diagnostics) {
+	file := pl.dir
+	if len(in.Srcs) > 0 {
+		file = filepath.Join(pl.dir, filepath.FromSlash(in.Srcs[0]))
+	}
+	pos := hcl.Pos{Line: 1, Column: 1, Byte: 0}
+	rng := hcl.Range{Filename: pl.w.display(file), Start: pos, End: pos}
+	t := &Target{Label: label.Label{Repo: pl.pkg.Repo, Pkg: pl.pkg.Pkg, Name: in.Name}, Kind: in.Kind, Range: rng}
+	p := &pending{t: t}
+	diags := pl.addInferred(p, in)
+	return p, append(diags, pl.defaults(p, map[string]bool{})...)
+}
+
+// addInferred adds an inferred target's srcs and deps to p's.
+func (pl *pkgLoader) addInferred(p *pending, in Inferred) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	rng := p.t.Range
+	srcs := append([]string(nil), in.Srcs...)
+	if len(in.Globs) > 0 {
+		files, err := pl.list()
+		if err != nil {
+			return append(diags, errorAt(rng, "Can't list files", "%v", err))
+		}
+		srcs = append(srcs, glob.Filter(files, in.Globs, nil)...)
+	}
+	for _, s := range srcs {
+		p.srcs = append(p.srcs, s)
+		p.ranges = append(p.ranges, rng)
+	}
+	for _, d := range in.Deps {
+		l, err := label.Parse(d, pl.pkg)
+		if err != nil {
+			diags = append(diags, errorAt(rng, "Invalid label", "deps of inferred %s: %v.", p.t.Label, err))
+			continue
+		}
+		p.refs = append(p.refs, Ref{To: l, Kind: Dep, Range: rng})
+	}
+	return diags
 }
 
 // applyRule fills in what the target left out from its rule. env
@@ -626,6 +698,66 @@ func (pl *pkgLoader) list() ([]string, error) {
 	}
 	pl.listd = true
 	return pl.files, nil
+}
+
+// fileSrcs turns srcs labels that name no target into files when the
+// label's directory in the same repo has that file, as in
+// srcs = ["//deploy:agent.yaml"].
+func (w *Workspace) fileSrcs() {
+	known := map[label.Label]bool{}
+	for _, t := range w.Targets {
+		known[t.Label] = true
+	}
+	trees := map[*Repo]*tree{}
+	for _, t := range w.Targets {
+		var refs []Ref
+		for _, r := range t.Refs {
+			if r.Kind == Src && !known[r.To] && r.To.Repo == t.Label.Repo {
+				if f, ok := w.sourceFile(r.To, trees); ok {
+					if !contains(t.Srcs, f) {
+						t.Srcs = append(t.Srcs, f)
+					}
+					continue
+				}
+			}
+			refs = append(refs, r)
+		}
+		t.Refs = refs
+	}
+}
+
+// sourceFile returns l as a file's slash path from its repo's root when
+// there's a file there the loader doesn't skip.
+func (w *Workspace) sourceFile(l label.Label, trees map[*Repo]*tree) (string, bool) {
+	r := w.Repo(l.Repo)
+	if r == nil {
+		return "", false
+	}
+	t := trees[r]
+	if t == nil {
+		t = w.newTree(r)
+		trees[r] = t
+	}
+	for d := l.Pkg; d != "" && d != "."; d = path.Dir(d) {
+		if strings.HasPrefix(path.Base(d), ".") || t.skip(d) {
+			return "", false
+		}
+	}
+	rel := path.Join(l.Pkg, l.Name)
+	fi, err := os.Stat(filepath.Join(r.Dir, filepath.FromSlash(rel)))
+	if err != nil || !fi.Mode().IsRegular() || l.Name == BuildFile || l.Name == ConfigFile {
+		return "", false
+	}
+	return rel, true
+}
+
+func contains(ss []string, s string) bool {
+	for _, x := range ss {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 func ctyStrings(v cty.Value) []string {
