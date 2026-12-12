@@ -1,0 +1,292 @@
+package build
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+
+	"github.com/zoctl/everything/internal/label"
+)
+
+// writeTree writes files (slash paths to contents) under a new temp dir.
+func writeTree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func load(t *testing.T, dir string) *Workspace {
+	t.Helper()
+	w, diags := Load(dir)
+	if diags.HasErrors() {
+		t.Fatalf("Load: %s", diagText(w, diags))
+	}
+	return w
+}
+
+func diagText(w *Workspace, diags hcl.Diagnostics) string {
+	var b strings.Builder
+	hcl.NewDiagnosticTextWriter(&b, w.Files(), 0, false).WriteDiagnostics(diags)
+	return b.String()
+}
+
+// loadErr loads dir and returns its diagnostics as text, failing when
+// there are none.
+func loadErr(t *testing.T, dir string) string {
+	t.Helper()
+	w, diags := Load(dir)
+	if !diags.HasErrors() {
+		t.Fatal("Load succeeded, want an error")
+	}
+	return diagText(w, diags)
+}
+
+func target(t *testing.T, w *Workspace, s string) *Target {
+	t.Helper()
+	l, err := label.Parse(s, label.Label{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tg := range w.Targets {
+		if tg.Label == l {
+			return tg
+		}
+	}
+	t.Fatalf("no target %s", s)
+	return nil
+}
+
+func labels(ls []label.Label) []string {
+	var out []string
+	for _, l := range ls {
+		out = append(out, l.String())
+	}
+	return out
+}
+
+func TestLoad(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"everything.hcl": `
+ignore = ["node_modules"]
+
+repo "gomatter" {
+  path = "vendor/gomatter"
+}
+
+rule "go_binary" {
+  cmd   = "go build -o $OUT ."
+  tools = ["//tools:go"]
+  env   = { CGO_ENABLED = "0", GOOS = "linux" }
+}
+`,
+		"tools/BUILD.hcl": `
+group "go" {}
+`,
+		"server/BUILD.hcl": `
+locals {
+  base = "server"
+  srcs = glob(["*.go"], ["*_test.go"])
+  out  = "${local.base}.bin"
+}
+
+go_binary "server" {
+  srcs = concat(local.srcs, [":api_pb", "api.pb.go"])
+  deps = ["//lib", "@gomatter//device"]
+  outs = [local.out]
+  env  = { GOOS = "darwin" }
+}
+
+genrule "api_pb" {
+  srcs = ["api.proto"]
+  outs = ["api.pb.go"]
+  cmd  = "protoc --go_out=. $SRCS"
+}
+
+test "server_test" {
+  srcs = glob(["**/*_test.go"])
+  deps = [":server"]
+  cmd  = "go test ./..."
+  tags = ["${name}-tag"]
+}
+`,
+		"server/main.go":            "",
+		"server/main_test.go":       "",
+		"server/api.proto":          "",
+		"server/internal/x_test.go": "",
+		"lib/BUILD.hcl":             `group "lib" { srcs = glob(["**"]) }`,
+		"lib/lib.go":                "",
+		"lib/sub/sub.go":            "",
+		"lib/inner/BUILD.hcl":       `group "inner" {}`,
+		"lib/inner/hidden.go":       "",
+		"node_modules/BUILD.hcl":    `this isn't even hcl {{{`,
+		"vendor/gomatter/everything.hcl": `
+repo "ignored" { path = "nowhere" }
+rule "device_kind" {}
+`,
+		"vendor/gomatter/device/BUILD.hcl": `device_kind "device" {}`,
+	})
+	w := load(t, dir)
+
+	var all []string
+	for _, tg := range w.Targets {
+		all = append(all, tg.Label.String())
+	}
+	want := []string{"//lib:lib", "//lib/inner:inner", "//server:api_pb", "//server:server", "//server:server_test", "//tools:go", "@gomatter//device:device"}
+	if !reflect.DeepEqual(all, want) {
+		t.Fatalf("targets = %q, want %q", all, want)
+	}
+
+	srv := target(t, w, "//server:server")
+	if srv.Kind != "go_binary" || srv.Cmd != "go build -o $OUT ." {
+		t.Errorf("server kind %q cmd %q, want the rule's", srv.Kind, srv.Cmd)
+	}
+	if want := []string{"server/main.go"}; !reflect.DeepEqual(srv.Srcs, want) {
+		t.Errorf("server srcs = %q, want %q", srv.Srcs, want)
+	}
+	if want := []string{"server/server.bin"}; !reflect.DeepEqual(srv.Outs, want) {
+		t.Errorf("server outs = %q, want %q", srv.Outs, want)
+	}
+	if got, want := labels(srv.RefsOf(Src)), []string{"//server:api_pb"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("server src targets = %q, want %q (once, by label and by out)", got, want)
+	}
+	if got, want := labels(srv.RefsOf(Dep)), []string{"//lib:lib", "@gomatter//device:device"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("server deps = %q, want %q", got, want)
+	}
+	if got, want := labels(srv.RefsOf(Tool)), []string{"//tools:go"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("server tools = %q, want %q", got, want)
+	}
+	if want := map[string]string{"CGO_ENABLED": "0", "GOOS": "darwin"}; !reflect.DeepEqual(srv.Env, want) {
+		t.Errorf("server env = %v, want %v", srv.Env, want)
+	}
+
+	st := target(t, w, "//server:server_test")
+	if !st.Test || !reflect.DeepEqual(st.Tags, []string{"server_test-tag"}) {
+		t.Errorf("server_test test=%v tags=%q", st.Test, st.Tags)
+	}
+	if want := []string{"server/internal/x_test.go", "server/main_test.go"}; !reflect.DeepEqual(st.Srcs, want) {
+		t.Errorf("server_test srcs = %q, want %q", st.Srcs, want)
+	}
+
+	lib := target(t, w, "//lib:lib")
+	if want := []string{"lib/lib.go", "lib/sub/sub.go"}; !reflect.DeepEqual(lib.Srcs, want) {
+		t.Errorf("lib srcs = %q, want %q (no BUILD.hcl, nothing from //lib/inner)", lib.Srcs, want)
+	}
+
+	if r := w.Repo("gomatter"); r == nil || r.Rules["device_kind"] == nil {
+		t.Error("gomatter's own rules weren't read")
+	}
+	if w.Repo("ignored") != nil {
+		t.Error("a repo's own repo blocks only count in the workspace root")
+	}
+	dev := target(t, w, "@gomatter//device")
+	if dev.Range.Filename != "vendor/gomatter/device/BUILD.hcl" {
+		t.Errorf("device file %q", dev.Range.Filename)
+	}
+}
+
+func TestRepoOutsideRoot(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"ws/everything.hcl": `repo "other" { path = "../other" }`,
+		"ws/BUILD.hcl":      `group "top" { deps = ["@other//:lib"] }`,
+		"other/BUILD.hcl":   `group "lib" { deps = [":more", "//pkg"] }`,
+		"other/pkg/BUILD.hcl": `
+group "more" {}
+group "pkg" {}
+`,
+	})
+	w := load(t, filepath.Join(dir, "ws"))
+	lib := target(t, w, "@other//:lib")
+	if got, want := labels(lib.RefsOf(Dep)), []string{"@other//:more", "@other//pkg:pkg"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("lib deps = %q, want %q: // inside a repo means that repo", got, want)
+	}
+}
+
+func TestNestedConfigIsABoundary(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"everything.hcl":            ``,
+		"BUILD.hcl":                 `group "all_files" { srcs = glob(["**"]) }`,
+		"a.txt":                     "",
+		"standalone/everything.hcl": ``,
+		"standalone/BUILD.hcl":      `group "x" {}`,
+		"standalone/b.txt":          "",
+	})
+	w := load(t, dir)
+	if len(w.Targets) != 1 {
+		t.Fatalf("got %d targets, want only the root's", len(w.Targets))
+	}
+	if want := []string{"a.txt"}; !reflect.DeepEqual(w.Targets[0].Srcs, want) {
+		t.Errorf("srcs = %q, want %q", w.Targets[0].Srcs, want)
+	}
+}
+
+func TestErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  []string
+	}{
+		{"unknown kind", map[string]string{"BUILD.hcl": `genrul "x" {}`}, []string{"Unknown kind", `Did you mean "genrule"?`}},
+		{"undeclared kind", map[string]string{"BUILD.hcl": `go_binary "x" {}`}, []string{"declare it with rule \"go_binary\""}},
+		{"duplicate target", map[string]string{"BUILD.hcl": "group \"x\" {}\ngroup \"x\" {}"}, []string{"Duplicate target", "//:x is already defined at BUILD.hcl:1"}},
+		{"unsupported attr", map[string]string{"BUILD.hcl": `group "x" { visibility = ["//..."] }`}, []string{"Unsupported argument", "not visibility"}},
+		{"top-level attr", map[string]string{"BUILD.hcl": `x = 1`}, []string{"takes only blocks"}},
+		{"empty glob", map[string]string{"BUILD.hcl": `group "x" { srcs = glob(["*.go"]) }`}, []string{`glob(["*.go"]) matches no files in //`}},
+		{"missing src", map[string]string{"BUILD.hcl": `group "x" { srcs = ["nope.go"] }`}, []string{"There's no file nope.go in //"}},
+		{"src in subpackage", map[string]string{"BUILD.hcl": `group "x" { srcs = ["sub/a.go"] }`, "sub/BUILD.hcl": ``, "sub/a.go": ""}, []string{"sub/a.go is in package //sub"}},
+		{"src leaves package", map[string]string{"BUILD.hcl": `group "x" { srcs = ["../a.go"] }`}, []string{"leaves the package"}},
+		{"bad label", map[string]string{"BUILD.hcl": `group "x" { deps = ["lib"] }`}, []string{"a label starts with //, @ or :"}},
+		{"genrule needs cmd", map[string]string{"BUILD.hcl": `genrule "x" { outs = ["a"] }`}, []string{"A genrule needs cmd and outs"}},
+		{"group takes no cmd", map[string]string{"BUILD.hcl": `group "x" { cmd = "true" }`}, []string{"A group takes only srcs, deps and tags, not cmd"}},
+		{"duplicate out", map[string]string{"BUILD.hcl": "genrule \"a\" {\n  outs = [\"o\"]\n  cmd = \"x\"\n}\ngenrule \"b\" {\n  outs = [\"o\"]\n  cmd = \"x\"\n}"}, []string{"Duplicate out", "//:b makes o, which //:a already makes"}},
+		{"circular locals", map[string]string{"BUILD.hcl": "locals {\n  a = local.b\n  b = local.a\n}"}, []string{"Circular locals", "local.a refers to itself"}},
+		{"reserved name", map[string]string{"BUILD.hcl": `group "all" {}`}, []string{"kept for patterns"}},
+		{"missing repo", map[string]string{"everything.hcl": `repo "x" { path = "nope" }`}, []string{"Missing repo", `repo "x"`}},
+		{"rule shadows builtin", map[string]string{"everything.hcl": `rule "genrule" {}`}, []string{"is a built-in kind"}},
+		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo and rule blocks"}},
+		{"env name", map[string]string{"BUILD.hcl": `genrule "x" {
+  outs = ["a"]
+  cmd  = "x"
+  env  = { "1BAD" = "x" }
+}`}, []string{`"1BAD" isn't a valid environment variable name`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"everything.hcl": ""}
+			for k, v := range tc.files {
+				files[k] = v
+			}
+			got := loadErr(t, writeTree(t, files))
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("errors don't mention %q:\n%s", w, got)
+				}
+			}
+		})
+	}
+}
+
+func TestFind(t *testing.T) {
+	dir := writeTree(t, map[string]string{"everything.hcl": "", "a/b/c.txt": ""})
+	got, err := Find(filepath.Join(dir, "a", "b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != dir {
+		t.Errorf("Find = %s, want %s", got, dir)
+	}
+	if _, err := Find(t.TempDir()); err == nil {
+		t.Error("Find with no everything.hcl above succeeded")
+	}
+}

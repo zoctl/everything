@@ -1,6 +1,8 @@
 /bin/
 /build/
 /dist/
+# A global build/ ignore would drop the Go package.
+!/internal/build/
 
 # Agent instructions stay local.
 AGENTS.md

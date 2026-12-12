@@ -1,0 +1,599 @@
+package build
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/agext/levenshtein"
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
+
+	"github.com/zoctl/everything/internal/glob"
+	"github.com/zoctl/everything/internal/label"
+)
+
+// A RefKind says how a target uses another.
+type RefKind string
+
+const (
+	Dep  RefKind = "dep"  // in deps
+	Src  RefKind = "src"  // in srcs: its outs are inputs
+	Tool RefKind = "tool" // in tools: its outs run during cmd
+)
+
+// A Ref is one target naming another.
+type Ref struct {
+	To    label.Label
+	Kind  RefKind
+	Range hcl.Range
+}
+
+// A Target is one block in a BUILD.hcl, with its rule's defaults filled
+// in and its srcs resolved to files and targets.
+type Target struct {
+	Label label.Label
+	Kind  string
+	Test  bool
+	Srcs  []string // source files, slash paths from the repo root
+	Outs  []string // generated files, slash paths from the repo root
+	Refs  []Ref    // srcs' targets, then deps, then tools
+	Cmd   string
+	Env   map[string]string
+	Tags  []string
+	Range hcl.Range
+}
+
+// RefsOf returns the labels t refers to as kind, in order.
+func (t *Target) RefsOf(kind RefKind) []label.Label {
+	var out []label.Label
+	for _, r := range t.Refs {
+		if r.Kind == kind {
+			out = append(out, r.To)
+		}
+	}
+	return out
+}
+
+// tree is what package loading needs to know about a repo's layout.
+type tree struct {
+	repo   *Repo
+	pkgs   map[string]bool
+	ignore map[string]bool
+	others []string // other repos' directories
+}
+
+// skip reports whether rel, a directory's slash path from the repo root,
+// belongs to something else: an ignored directory, another repo, or
+// another repo's root that isn't declared.
+func (t *tree) skip(rel string) bool {
+	if t.ignore[rel] {
+		return true
+	}
+	abs := filepath.Join(t.repo.Dir, filepath.FromSlash(rel))
+	for _, o := range t.others {
+		if abs == o {
+			return true
+		}
+	}
+	_, err := os.Stat(filepath.Join(abs, ConfigFile))
+	return err == nil
+}
+
+// loadRepo finds r's packages and loads them.
+func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
+	t := &tree{repo: r, pkgs: map[string]bool{}, ignore: map[string]bool{}}
+	for _, d := range r.Ignore {
+		t.ignore[d] = true
+	}
+	for _, o := range w.Repos {
+		if o != r && within(r.Dir, o.Dir) {
+			t.others = append(t.others, o.Dir)
+		}
+	}
+	var diags hcl.Diagnostics
+	err := filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		rel := ""
+		if p != r.Dir {
+			rp, err := filepath.Rel(r.Dir, p)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rp)
+			if strings.HasPrefix(d.Name(), ".") || t.skip(rel) {
+				return filepath.SkipDir
+			}
+		}
+		if _, err := os.Stat(filepath.Join(p, BuildFile)); err != nil {
+			return nil
+		}
+		if err := label.ValidPkg(rel); err != nil {
+			diags = append(diags, errorf("Invalid package", "%s: %v.", w.display(filepath.Join(p, BuildFile)), err))
+			return nil
+		}
+		t.pkgs[rel] = true
+		r.Packages = append(r.Packages, rel)
+		return nil
+	})
+	if err != nil {
+		return append(diags, errorf("Can't read repo", "%v", err))
+	}
+	sort.Strings(r.Packages)
+	for _, pkg := range r.Packages {
+		diags = append(diags, w.loadPackage(t, pkg)...)
+	}
+	return diags
+}
+
+// pkgLoader loads one BUILD.hcl.
+type pkgLoader struct {
+	w     *Workspace
+	t     *tree
+	pkg   label.Label // Name unset
+	dir   string
+	files []string // the package's files, listed on the first glob
+	listd bool
+}
+
+// pending is a target whose srcs wait for the package's outs.
+type pending struct {
+	t      *Target
+	srcs   []string
+	ranges []hcl.Range
+	refs   []Ref // deps and tools
+}
+
+func (w *Workspace) loadPackage(t *tree, pkg string) hcl.Diagnostics {
+	pl := &pkgLoader{
+		w:   w,
+		t:   t,
+		pkg: label.Label{Repo: t.repo.Name, Pkg: pkg},
+		dir: filepath.Join(t.repo.Dir, filepath.FromSlash(pkg)),
+	}
+	file := filepath.Join(pl.dir, BuildFile)
+	src, err := os.ReadFile(file)
+	if err != nil {
+		return hcl.Diagnostics{errorf("Can't read "+BuildFile, "%v", err)}
+	}
+	f, diags := w.parser.ParseHCL(src, w.display(file))
+	if diags.HasErrors() {
+		return diags
+	}
+	body := f.Body.(*hclsyntax.Body)
+	for _, a := range sortedAttrs(body) {
+		diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "%s takes only blocks: locals and targets like genrule \"name\" { ... }.", BuildFile))
+	}
+	var localBlocks []*hclsyntax.Block
+	for _, b := range body.Blocks {
+		if b.Type == "locals" {
+			localBlocks = append(localBlocks, b)
+		}
+	}
+	locals, ds := pl.locals(localBlocks)
+	diags = append(diags, ds...)
+
+	byName := map[string]*Target{}
+	var todo []*pending
+	for _, b := range body.Blocks {
+		if b.Type == "locals" {
+			continue
+		}
+		p, ds := pl.target(b, locals)
+		diags = append(diags, ds...)
+		if p == nil {
+			continue
+		}
+		if prev := byName[p.t.Label.Name]; prev != nil {
+			diags = append(diags, errorAt(b.LabelRanges[0], "Duplicate target", "%s is already defined at %s.", p.t.Label, where(prev.Range)))
+			continue
+		}
+		byName[p.t.Label.Name] = p.t
+		todo = append(todo, p)
+	}
+
+	// Outs belong to one target each, and srcs can name them.
+	outs := map[string]*Target{}
+	for _, p := range todo {
+		for _, o := range p.t.Outs {
+			if prev := outs[o]; prev != nil {
+				diags = append(diags, errorAt(p.t.Range, "Duplicate out", "%s makes %s, which %s already makes.", p.t.Label, o, prev.Label))
+				continue
+			}
+			outs[o] = p.t
+		}
+	}
+	for _, p := range todo {
+		diags = append(diags, pl.resolveSrcs(p, outs)...)
+		w.Targets = append(w.Targets, p.t)
+	}
+	return diags
+}
+
+func (pl *pkgLoader) ctx(locals cty.Value, name string) *hcl.EvalContext {
+	fns := funcs()
+	fns["glob"] = pl.globFunc()
+	vars := map[string]cty.Value{
+		"local":   locals,
+		"package": cty.StringVal(pl.pkg.Pkg),
+		"repo":    cty.StringVal(pl.pkg.Repo),
+	}
+	if name != "" {
+		vars["name"] = cty.StringVal(name)
+	}
+	return &hcl.EvalContext{Variables: vars, Functions: fns}
+}
+
+// locals evaluates the locals blocks, each local once the ones it uses
+// are done.
+func (pl *pkgLoader) locals(blocks []*hclsyntax.Block) (cty.Value, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+	todo := map[string]*hclsyntax.Attribute{}
+	for _, b := range blocks {
+		if len(b.Labels) > 0 {
+			diags = append(diags, errorAt(b.LabelRanges[0], "Invalid locals block", "A locals block has no labels."))
+		}
+		for _, nb := range b.Body.Blocks {
+			diags = append(diags, unsupportedBlock(nb, "A locals block"))
+		}
+		for _, a := range sortedAttrs(b.Body) {
+			if prev := todo[a.Name]; prev != nil {
+				diags = append(diags, errorAt(a.NameRange, "Duplicate local", "local.%s is already defined at %s.", a.Name, where(prev.SrcRange)))
+				continue
+			}
+			todo[a.Name] = a
+		}
+	}
+	vals := map[string]cty.Value{}
+	for len(todo) > 0 {
+		names := make([]string, 0, len(todo))
+		for n := range todo {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		progress := false
+		for _, n := range names {
+			a := todo[n]
+			if !ready(a, todo) {
+				continue
+			}
+			v, ds := a.Expr.Value(pl.ctx(cty.ObjectVal(vals), ""))
+			diags = append(diags, ds...)
+			if ds.HasErrors() {
+				v = cty.DynamicVal
+			}
+			vals[n] = v
+			delete(todo, n)
+			progress = true
+		}
+		if !progress {
+			for _, n := range names {
+				diags = append(diags, errorAt(todo[n].SrcRange, "Circular locals", "local.%s refers to itself, directly or through other locals.", n))
+			}
+			break
+		}
+	}
+	return cty.ObjectVal(vals), diags
+}
+
+// ready reports whether a uses no local still waiting in todo.
+func ready(a *hclsyntax.Attribute, todo map[string]*hclsyntax.Attribute) bool {
+	for _, tr := range a.Expr.Variables() {
+		if tr.RootName() != "local" {
+			continue
+		}
+		if len(tr) < 2 {
+			// The whole local object: wait until it's the last one.
+			return len(todo) == 1
+		}
+		if at, ok := tr[1].(hcl.TraverseAttr); ok && todo[at.Name] != nil {
+			return false
+		}
+	}
+	return true
+}
+
+var targetAttrs = map[string]bool{"srcs": true, "deps": true, "outs": true, "tools": true, "cmd": true, "env": true, "tags": true}
+
+// target reads one target block and fills in its rule's defaults.
+func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+	repo := pl.t.repo
+	kind := b.Type
+	rule := repo.Rules[kind]
+	if rule == nil && !builtinKinds[kind] {
+		detail := fmt.Sprintf("There's no kind %q: declare it with rule %q { ... } in %s.", kind, kind, pl.w.display(filepath.Join(repo.Dir, ConfigFile)))
+		if s := pl.suggest(kind); s != "" {
+			detail = fmt.Sprintf("There's no kind %q. Did you mean %q?", kind, s)
+		}
+		return nil, append(diags, errorAt(b.TypeRange, "Unknown kind", "%s", detail))
+	}
+	if len(b.Labels) != 1 {
+		return nil, append(diags, errorAt(b.DefRange(), "Invalid target block", "A target block has one label, its name: %s \"name\" { ... }.", kind))
+	}
+	name := b.Labels[0]
+	if err := label.ValidName(name); err != nil {
+		return nil, append(diags, errorAt(b.LabelRanges[0], "Invalid target name", "%v.", err))
+	}
+	t := &Target{Label: label.Label{Repo: pl.pkg.Repo, Pkg: pl.pkg.Pkg, Name: name}, Kind: kind, Range: b.DefRange()}
+	p := &pending{t: t}
+	for _, nb := range b.Body.Blocks {
+		diags = append(diags, unsupportedBlock(nb, "A target"))
+	}
+	ctx := pl.ctx(locals, name)
+	set := map[string]bool{}
+	for _, a := range sortedAttrs(b.Body) {
+		if !targetAttrs[a.Name] {
+			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A target takes srcs, deps, outs, tools, cmd, env and tags, not %s.", a.Name))
+			continue
+		}
+		set[a.Name] = true
+		var ds hcl.Diagnostics
+		switch a.Name {
+		case "srcs":
+			p.srcs, p.ranges, ds = evalStrings(a, ctx)
+		case "deps", "tools":
+			kind := Dep
+			if a.Name == "tools" {
+				kind = Tool
+			}
+			var ss []string
+			var ranges []hcl.Range
+			ss, ranges, ds = evalStrings(a, ctx)
+			for i, s := range ss {
+				l, err := label.Parse(s, pl.pkg)
+				if err != nil {
+					ds = append(ds, errorAt(ranges[i], "Invalid label", "%s: %v.", a.Name, err))
+					continue
+				}
+				p.refs = append(p.refs, Ref{To: l, Kind: kind, Range: ranges[i]})
+			}
+		case "outs":
+			var outs []string
+			var ranges []hcl.Range
+			outs, ranges, ds = evalStrings(a, ctx)
+			for i, o := range outs {
+				if err := pl.checkPath(o); err != nil {
+					ds = append(ds, errorAt(ranges[i], "Invalid out", "outs: %v.", err))
+					continue
+				}
+				t.Outs = append(t.Outs, o)
+			}
+		case "cmd":
+			t.Cmd, ds = evalString(a, ctx)
+		case "env":
+			t.Env, ds = evalEnv(a, ctx)
+		case "tags":
+			t.Tags, _, ds = evalStrings(a, ctx)
+		}
+		diags = append(diags, ds...)
+	}
+	if rule != nil {
+		pl.applyRule(p, rule, set)
+	}
+	diags = append(diags, checkKind(t, set)...)
+	for i, o := range t.Outs {
+		t.Outs[i] = path.Join(pl.pkg.Pkg, o)
+	}
+	return p, diags
+}
+
+// applyRule fills in what the target left out from its rule. env
+// merges, the target's keys winning.
+func (pl *pkgLoader) applyRule(p *pending, rule *Rule, set map[string]bool) {
+	t := p.t
+	t.Test = rule.Test
+	if !set["cmd"] && rule.set["cmd"] {
+		t.Cmd, set["cmd"] = rule.Cmd, true
+	}
+	if !set["outs"] && rule.set["outs"] {
+		t.Outs, set["outs"] = append([]string(nil), rule.Outs...), true
+	}
+	if !set["tags"] && rule.set["tags"] {
+		t.Tags = append([]string(nil), rule.Tags...)
+	}
+	if !set["tools"] && rule.set["tools"] {
+		for _, l := range rule.Tools {
+			p.refs = append(p.refs, Ref{To: l, Kind: Tool, Range: t.Range})
+		}
+		set["tools"] = true
+	}
+	if rule.set["env"] {
+		env := map[string]string{}
+		for k, v := range rule.Env {
+			env[k] = v
+		}
+		for k, v := range t.Env {
+			env[k] = v
+		}
+		t.Env, set["env"] = env, true
+	}
+}
+
+// checkKind checks what the built-in kinds need. Rule kinds can be
+// anything for now: running them comes later.
+func checkKind(t *Target, set map[string]bool) hcl.Diagnostics {
+	switch t.Kind {
+	case KindGenrule:
+		if t.Cmd == "" || len(t.Outs) == 0 {
+			return hcl.Diagnostics{errorAt(t.Range, "Incomplete genrule", "A genrule needs cmd and outs.")}
+		}
+	case KindTest:
+		t.Test = true
+		if t.Cmd == "" {
+			return hcl.Diagnostics{errorAt(t.Range, "Incomplete test", "A test needs cmd.")}
+		}
+	case KindGroup:
+		for _, a := range []string{"cmd", "outs", "tools", "env"} {
+			if set[a] {
+				return hcl.Diagnostics{errorAt(t.Range, "Invalid group", "A group takes only srcs, deps and tags, not %s.", a)}
+			}
+		}
+	}
+	return nil
+}
+
+func (pl *pkgLoader) suggest(kind string) string {
+	best, bestD := "", 3
+	try := func(k string) {
+		if d := levenshtein.Distance(kind, k, nil); d < bestD {
+			best, bestD = k, d
+		}
+	}
+	for k := range builtinKinds {
+		try(k)
+	}
+	for k := range pl.t.repo.Rules {
+		try(k)
+	}
+	try("locals")
+	return best
+}
+
+// checkPath checks a file path relative to the package: clean, and not
+// inside a subpackage or a directory the package doesn't own.
+func (pl *pkgLoader) checkPath(p string) error {
+	if err := cleanRel(p); err != nil {
+		return err
+	}
+	dir := path.Dir(p)
+	for dir != "." {
+		rel := path.Join(pl.pkg.Pkg, dir)
+		if pl.t.pkgs[rel] {
+			return fmt.Errorf("%s is in package %s; refer to a target there instead", p, label.Label{Repo: pl.pkg.Repo, Pkg: rel}.PkgString())
+		}
+		if strings.HasPrefix(path.Base(dir), ".") || pl.t.skip(rel) {
+			return fmt.Errorf("%s is in a directory %s skips", p, pl.pkg.PkgString())
+		}
+		dir = path.Dir(dir)
+	}
+	return nil
+}
+
+// resolveSrcs sorts p's srcs into labels, files and other targets' outs,
+// and puts the target's refs together.
+func (pl *pkgLoader) resolveSrcs(p *pending, outs map[string]*Target) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	t := p.t
+	seenFile := map[string]bool{}
+	var refs []Ref
+	for i, s := range p.srcs {
+		if label.IsLabel(s) {
+			l, err := label.Parse(s, pl.pkg)
+			if err != nil {
+				diags = append(diags, errorAt(p.ranges[i], "Invalid label", "srcs: %v.", err))
+				continue
+			}
+			refs = append(refs, Ref{To: l, Kind: Src, Range: p.ranges[i]})
+			continue
+		}
+		if err := pl.checkPath(s); err != nil {
+			diags = append(diags, errorAt(p.ranges[i], "Invalid src", "srcs: %v.", err))
+			continue
+		}
+		full := path.Join(pl.pkg.Pkg, s)
+		if owner := outs[full]; owner != nil {
+			refs = append(refs, Ref{To: owner.Label, Kind: Src, Range: p.ranges[i]})
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(pl.dir, filepath.FromSlash(s)))
+		switch {
+		case err != nil:
+			diags = append(diags, errorAt(p.ranges[i], "Missing src", "There's no file %s in %s, and no target there makes it.", s, pl.pkg.PkgString()))
+		case fi.IsDir():
+			diags = append(diags, errorAt(p.ranges[i], "Invalid src", "%s is a directory; use glob([\"%s/**\"]).", s, s))
+		case !seenFile[full]:
+			seenFile[full] = true
+			t.Srcs = append(t.Srcs, full)
+		}
+	}
+	seen := map[Ref]bool{}
+	for _, r := range append(refs, p.refs...) {
+		key := Ref{To: r.To, Kind: r.Kind}
+		if !seen[key] {
+			seen[key] = true
+			t.Refs = append(t.Refs, r)
+		}
+	}
+	return diags
+}
+
+// globFunc is glob(include, exclude...): the package's files matching
+// an include pattern and no exclude pattern, never empty.
+func (pl *pkgLoader) globFunc() function.Function {
+	return function.New(&function.Spec{
+		Description: "Lists the package's files matching include and not exclude.",
+		Params:      []function.Parameter{{Name: "include", Type: cty.List(cty.String)}},
+		VarParam:    &function.Parameter{Name: "exclude", Type: cty.List(cty.String)},
+		Type:        function.StaticReturnType(cty.List(cty.String)),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			include := ctyStrings(args[0])
+			var exclude []string
+			for _, a := range args[1:] {
+				exclude = append(exclude, ctyStrings(a)...)
+			}
+			for _, p := range append(append([]string(nil), include...), exclude...) {
+				if err := glob.Valid(p); err != nil {
+					return cty.NilVal, err
+				}
+			}
+			files, err := pl.list()
+			if err != nil {
+				return cty.NilVal, err
+			}
+			matched := glob.Filter(files, include, exclude)
+			if len(matched) == 0 {
+				return cty.NilVal, fmt.Errorf("glob(%q) matches no files in %s", include, pl.pkg.PkgString())
+			}
+			vals := make([]cty.Value, len(matched))
+			for i, m := range matched {
+				vals[i] = cty.StringVal(m)
+			}
+			return cty.ListVal(vals), nil
+		},
+	})
+}
+
+// list returns the package's files, without BUILD.hcl, everything.hcl
+// and anything in subpackages or skipped directories.
+func (pl *pkgLoader) list() ([]string, error) {
+	if pl.listd {
+		return pl.files, nil
+	}
+	files, err := glob.Files(pl.dir, func(rel string) bool {
+		full := path.Join(pl.pkg.Pkg, rel)
+		return pl.t.pkgs[full] || pl.t.skip(full)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		if f != BuildFile && f != ConfigFile {
+			pl.files = append(pl.files, f)
+		}
+	}
+	pl.listd = true
+	return pl.files, nil
+}
+
+func ctyStrings(v cty.Value) []string {
+	var out []string
+	for it := v.ElementIterator(); it.Next(); {
+		_, e := it.Element()
+		if !e.IsNull() && e.IsKnown() {
+			out = append(out, e.AsString())
+		}
+	}
+	return out
+}
