@@ -1,0 +1,453 @@
+package gen
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/glob"
+	"github.com/zoctl/everything/internal/label"
+)
+
+// A goModule is a go.mod in one of the workspace's repos.
+type goModule struct {
+	repo *build.Repo
+	dir  string // slash path from the repo root
+	path string // the module path
+	sum  bool   // there's a go.sum beside it
+}
+
+func (m *goModule) label() label.Label {
+	return label.Label{Repo: m.repo.Name, Pkg: m.dir, Name: goModName}
+}
+
+// goModName is the go_module target's name in a module's root package.
+const goModName = "go_mod"
+
+// A goPkg is one directory of Go files.
+type goPkg struct {
+	mod        *goModule
+	dir        string // slash path from the repo root
+	importPath string
+	name       string // the package clause of the non-test files
+	srcs       []string
+	testSrcs   []string
+	imports    []string
+	testImps   []string // the tests', in-package and _test
+	embeds     []string // files go:embed puts in the package
+	testEmbeds []string
+	testdata   bool // testdata has files the tests can read
+}
+
+func (p *goPkg) target() string {
+	return targetName(p.importPath)
+}
+
+func (p *goPkg) label() label.Label {
+	return label.Label{Repo: p.mod.repo.Name, Pkg: p.dir, Name: p.target()}
+}
+
+// targetName names a package's target after its import path's last
+// element, so //app/store means //app/store:store.
+func targetName(importPath string) string {
+	name := path.Base(importPath)
+	if label.ValidName(name) == nil {
+		return name
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.') {
+			return r
+		}
+		return '_'
+	}, name)
+	if label.ValidName(name) != nil {
+		return "lib"
+	}
+	return name
+}
+
+// goSkip reports whether Go itself leaves rel out: testdata, vendor and
+// directories starting with _ or a dot.
+func goSkip(rel string) bool {
+	for _, e := range strings.Split(rel, "/") {
+		if e == "testdata" || e == "vendor" || strings.HasPrefix(e, "_") || strings.HasPrefix(e, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// otherSrcs are files beside the Go files that go build compiles too.
+var otherSrcs = map[string]bool{".s": true, ".S": true, ".c": true, ".h": true, ".cc": true, ".cpp": true, ".cxx": true, ".hh": true, ".hpp": true, ".hxx": true, ".m": true, ".syso": true}
+
+// scanGo finds r's Go modules and packages among dirs, the directories
+// the loader would see.
+func scanGo(r *build.Repo, dirs []string) ([]*goModule, []*goPkg, []string) {
+	var warns []string
+	mods := map[string]*goModule{}
+	var modList []*goModule
+	for _, d := range dirs {
+		abs := filepath.Join(r.Dir, filepath.FromSlash(d))
+		src, err := os.ReadFile(filepath.Join(abs, "go.mod"))
+		if err != nil {
+			continue
+		}
+		mp := modulePath(src)
+		if mp == "" {
+			warns = append(warns, fmt.Sprintf("%s: no module line", filepath.Join(abs, "go.mod")))
+			continue
+		}
+		_, err = os.Stat(filepath.Join(abs, "go.sum"))
+		m := &goModule{repo: r, dir: d, path: mp, sum: err == nil}
+		mods[d] = m
+		modList = append(modList, m)
+	}
+	var pkgs []*goPkg
+	for _, d := range dirs {
+		if goSkip(d) {
+			continue
+		}
+		m := nearestModule(mods, d)
+		if m == nil {
+			continue
+		}
+		p, w := readGoDir(r, d, m)
+		warns = append(warns, w...)
+		if p != nil {
+			pkgs = append(pkgs, p)
+		}
+	}
+	return modList, pkgs, warns
+}
+
+func nearestModule(mods map[string]*goModule, dir string) *goModule {
+	for d := dir; ; d = path.Dir(d) {
+		if d == "." {
+			d = ""
+		}
+		if m := mods[d]; m != nil {
+			return m
+		}
+		if d == "" {
+			return nil
+		}
+	}
+}
+
+// modulePath reads the module line of a go.mod.
+func modulePath(src []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(src))
+	for sc.Scan() {
+		line := sc.Text()
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "module" {
+			if s, err := strconv.Unquote(f[1]); err == nil {
+				return s
+			}
+			return f[1]
+		}
+	}
+	return ""
+}
+
+// readGoDir reads the Go files in one directory, nil when there are
+// none.
+func readGoDir(r *build.Repo, dir string, m *goModule) (*goPkg, []string) {
+	abs := filepath.Join(r.Dir, filepath.FromSlash(dir))
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		return nil, []string{err.Error()}
+	}
+	importPath := m.path
+	if dir != m.dir {
+		rel := strings.TrimPrefix(dir, m.dir)
+		importPath = m.path + "/" + strings.TrimPrefix(rel, "/")
+	}
+	p := &goPkg{mod: m, dir: dir, importPath: importPath}
+	var warns []string
+	var others []string
+	imports := map[string]bool{}
+	testImps := map[string]bool{}
+	var embeds, testEmbeds []string
+	names := map[string][]string{}
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || strings.HasPrefix(n, ".") || strings.HasPrefix(n, "_") {
+			if e.IsDir() && n == "testdata" {
+				p.testdata = hasFiles(filepath.Join(abs, n))
+			}
+			continue
+		}
+		if !strings.HasSuffix(n, ".go") {
+			if otherSrcs[path.Ext(n)] {
+				others = append(others, n)
+			}
+			continue
+		}
+		f, err := readGoFile(filepath.Join(abs, n))
+		if err != nil {
+			warns = append(warns, err.Error())
+			continue
+		}
+		if f.ignored {
+			continue
+		}
+		if strings.HasSuffix(n, "_test.go") {
+			p.testSrcs = append(p.testSrcs, n)
+			for _, i := range f.imports {
+				testImps[i] = true
+			}
+			testEmbeds = append(testEmbeds, f.embeds...)
+			continue
+		}
+		names[f.pkg] = append(names[f.pkg], n)
+		p.srcs = append(p.srcs, n)
+		for _, i := range f.imports {
+			imports[i] = true
+		}
+		embeds = append(embeds, f.embeds...)
+	}
+	if len(p.srcs) == 0 && len(p.testSrcs) == 0 {
+		return nil, warns
+	}
+	if len(names) > 1 {
+		var all []string
+		for n, files := range names {
+			all = append(all, fmt.Sprintf("%s (%s)", n, strings.Join(files, ", ")))
+		}
+		sort.Strings(all)
+		return nil, append(warns, fmt.Sprintf("%s: more than one package: %s", abs, strings.Join(all, ", ")))
+	}
+	for n := range names {
+		p.name = n
+	}
+	if len(p.srcs) > 0 {
+		p.srcs = append(p.srcs, others...)
+	}
+	p.imports = keys(imports)
+	p.testImps = keys(testImps)
+	var w []string
+	p.embeds, w = resolveEmbeds(abs, embeds)
+	warns = append(warns, w...)
+	p.testEmbeds, w = resolveEmbeds(abs, testEmbeds)
+	warns = append(warns, w...)
+	sort.Strings(p.srcs)
+	sort.Strings(p.testSrcs)
+	return p, warns
+}
+
+func keys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// hasFiles reports whether dir has a file the loader's glob would see.
+func hasFiles(dir string) bool {
+	found := false
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || found {
+			return filepath.SkipDir
+		}
+		if d.IsDir() {
+			if p != dir && (strings.HasPrefix(d.Name(), ".") || exists(filepath.Join(p, build.ConfigFile)) || exists(filepath.Join(p, build.BuildFile))) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		found = true
+		return filepath.SkipAll
+	})
+	return found
+}
+
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+type goFile struct {
+	pkg     string
+	imports []string
+	embeds  []string // go:embed patterns
+	ignored bool     // a build constraint no build satisfies, like ignore
+}
+
+func readGoFile(name string) (*goFile, error) {
+	src, err := os.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly|parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	gf := &goFile{pkg: f.Name.Name}
+	for _, cg := range f.Comments {
+		if cg.Pos() > f.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if !constraint.IsGoBuild(c.Text) {
+				continue
+			}
+			if x, err := constraint.Parse(c.Text); err == nil && !satisfiable(x) {
+				gf.ignored = true
+			}
+		}
+	}
+	for _, i := range f.Imports {
+		p, err := strconv.Unquote(i.Path.Value)
+		if err == nil {
+			gf.imports = append(gf.imports, p)
+		}
+	}
+	if !bytes.Contains(src, []byte("//go:embed")) {
+		return gf, nil
+	}
+	// The directives are comments: a whole parse tells them from
+	// strings that happen to hold //go:embed.
+	f, err = parser.ParseFile(fset, name, src, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	for _, cg := range f.Comments {
+		for _, c := range cg.List {
+			rest, ok := strings.CutPrefix(c.Text, "//go:embed")
+			if !ok || (rest != "" && rest[0] != ' ' && rest[0] != '\t') {
+				continue
+			}
+			pats, err := embedArgs(rest)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %v", name, err)
+			}
+			gf.embeds = append(gf.embeds, pats...)
+		}
+	}
+	return gf, nil
+}
+
+// satisfiable reports whether some set of tags without ignore makes x
+// true. Files behind //go:build ignore, or a constraint nothing meets,
+// aren't part of any build.
+func satisfiable(x constraint.Expr) bool {
+	tags := map[string]bool{}
+	x.Eval(func(t string) bool { tags[t] = true; return true })
+	delete(tags, "ignore")
+	names := keys(tags)
+	if len(names) > 16 {
+		return true
+	}
+	for bits := 0; bits < 1<<len(names); bits++ {
+		on := map[string]bool{}
+		for i, n := range names {
+			on[n] = bits&(1<<i) != 0
+		}
+		if x.Eval(func(t string) bool { return on[t] }) {
+			return true
+		}
+	}
+	return false
+}
+
+// embedArgs splits a go:embed line's patterns, plain or quoted.
+func embedArgs(s string) ([]string, error) {
+	var out []string
+	s = strings.TrimSpace(s)
+	for s != "" {
+		var arg string
+		switch s[0] {
+		case '"', '`':
+			end := strings.IndexByte(s[1:], s[0])
+			if end < 0 {
+				return nil, fmt.Errorf("go:embed: unterminated %c", s[0])
+			}
+			q := s[:end+2]
+			u, err := strconv.Unquote(q)
+			if err != nil {
+				return nil, fmt.Errorf("go:embed: %v", err)
+			}
+			arg, s = u, s[end+2:]
+		default:
+			i := strings.IndexAny(s, " \t")
+			if i < 0 {
+				i = len(s)
+			}
+			arg, s = s[:i], s[i:]
+		}
+		out = append(out, arg)
+		s = strings.TrimSpace(s)
+	}
+	return out, nil
+}
+
+// resolveEmbeds lists the files go:embed patterns take from dir, the way
+// the go command does: a directory brings the files below it, leaving
+// out names starting with . or _ unless the pattern starts with all:.
+func resolveEmbeds(dir string, patterns []string) ([]string, []string) {
+	var warns []string
+	seen := map[string]bool{}
+	for _, pat := range patterns {
+		all := false
+		if p, ok := strings.CutPrefix(pat, "all:"); ok {
+			pat, all = p, true
+		}
+		matches, err := filepath.Glob(filepath.Join(dir, filepath.FromSlash(pat)))
+		if err != nil || len(matches) == 0 {
+			warns = append(warns, fmt.Sprintf("%s: go:embed %s matches nothing", dir, pat))
+			continue
+		}
+		for _, m := range matches {
+			fi, err := os.Stat(m)
+			if err != nil {
+				continue
+			}
+			if !fi.IsDir() {
+				rel, _ := filepath.Rel(dir, m)
+				seen[filepath.ToSlash(rel)] = true
+				continue
+			}
+			files, err := glob.Files(m, nil)
+			if err != nil {
+				warns = append(warns, err.Error())
+				continue
+			}
+			base, _ := filepath.Rel(dir, m)
+			for _, f := range files {
+				if !all && hiddenPath(f) {
+					continue
+				}
+				seen[path.Join(filepath.ToSlash(base), f)] = true
+			}
+		}
+	}
+	return keys(seen), warns
+}
+
+func hiddenPath(rel string) bool {
+	for _, e := range strings.Split(rel, "/") {
+		if strings.HasPrefix(e, ".") || strings.HasPrefix(e, "_") {
+			return true
+		}
+	}
+	return false
+}

@@ -86,8 +86,7 @@ func (t *tree) skip(rel string) bool {
 	return err == nil
 }
 
-// loadRepo finds r's packages and loads them.
-func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
+func (w *Workspace) newTree(r *Repo) *tree {
 	t := &tree{repo: r, pkgs: map[string]bool{}, ignore: map[string]bool{}}
 	for _, d := range r.Ignore {
 		t.ignore[d] = true
@@ -97,8 +96,20 @@ func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
 			t.others = append(t.others, o.Dir)
 		}
 	}
-	var diags hcl.Diagnostics
-	err := filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, err error) error {
+	return t
+}
+
+// Dirs returns r's directories as slash paths from its root ("" for the
+// root), parents first: the ones that can be packages. It leaves out
+// directories starting with a dot, the ones in ignore, other repos and
+// any with an everything.hcl of their own.
+func (w *Workspace) Dirs(r *Repo) ([]string, error) {
+	return w.newTree(r).dirs()
+}
+
+func (t *tree) dirs() ([]string, error) {
+	var out []string
+	err := filepath.WalkDir(t.repo.Dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -106,8 +117,8 @@ func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
 			return nil
 		}
 		rel := ""
-		if p != r.Dir {
-			rp, err := filepath.Rel(r.Dir, p)
+		if p != t.repo.Dir {
+			rp, err := filepath.Rel(t.repo.Dir, p)
 			if err != nil {
 				return err
 			}
@@ -116,19 +127,31 @@ func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
 				return filepath.SkipDir
 			}
 		}
-		if _, err := os.Stat(filepath.Join(p, BuildFile)); err != nil {
-			return nil
+		out = append(out, rel)
+		return nil
+	})
+	return out, err
+}
+
+// loadRepo finds r's packages and loads them.
+func (w *Workspace) loadRepo(r *Repo) hcl.Diagnostics {
+	t := w.newTree(r)
+	var diags hcl.Diagnostics
+	dirs, err := t.dirs()
+	if err != nil {
+		return append(diags, errorf("Can't read repo", "%v", err))
+	}
+	for _, rel := range dirs {
+		file := filepath.Join(r.Dir, filepath.FromSlash(rel), BuildFile)
+		if _, err := os.Stat(file); err != nil {
+			continue
 		}
 		if err := label.ValidPkg(rel); err != nil {
-			diags = append(diags, errorf("Invalid package", "%s: %v.", w.display(filepath.Join(p, BuildFile)), err))
-			return nil
+			diags = append(diags, errorf("Invalid package", "%s: %v.", w.display(file), err))
+			continue
 		}
 		t.pkgs[rel] = true
 		r.Packages = append(r.Packages, rel)
-		return nil
-	})
-	if err != nil {
-		return append(diags, errorf("Can't read repo", "%v", err))
 	}
 	sort.Strings(r.Packages)
 	for _, pkg := range r.Packages {
@@ -440,6 +463,8 @@ func checkKind(t *Target, set map[string]bool) hcl.Diagnostics {
 				return hcl.Diagnostics{errorAt(t.Range, "Invalid group", "A group takes only srcs, deps and tags, not %s.", a)}
 			}
 		}
+	case KindGoTest:
+		t.Test = true
 	}
 	return nil
 }

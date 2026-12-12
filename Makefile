@@ -50,6 +50,8 @@ dist:
 examples: build
 	bin/everything -w examples/monorepo targets -o kind
 	bin/everything -w examples/monorepo path //app:server @shared//proto:api
+	bin/everything -w examples/go gen -check
+	bin/everything -w examples/go deps //cmd/hello
 
 check:
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo 'gofmt needed'; exit 1; }

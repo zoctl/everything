@@ -29,9 +29,22 @@ const (
 	KindGenrule = "genrule" // runs cmd to make outs
 	KindTest    = "test"    // runs cmd; it passes when cmd exits 0
 	KindGroup   = "group"   // names srcs and deps, runs nothing
+
+	// Go, as everything gen writes it. A rule block can give these
+	// defaults.
+	KindGoModule  = "go_module"  // go.mod and go.sum
+	KindGoLibrary = "go_library" // a package
+	KindGoBinary  = "go_binary"  // a main package
+	KindGoTest    = "go_test"    // a package's tests
 )
 
-var builtinKinds = map[string]bool{KindGenrule: true, KindTest: true, KindGroup: true}
+var builtinKinds = map[string]bool{
+	KindGenrule: true, KindTest: true, KindGroup: true,
+	KindGoModule: true, KindGoLibrary: true, KindGoBinary: true, KindGoTest: true,
+}
+
+// fixedKinds can't be redeclared with a rule block.
+var fixedKinds = map[string]bool{KindGenrule: true, KindTest: true, KindGroup: true}
 
 // A Workspace is everything.hcl's directory, the repos it names and
 // their targets.
@@ -105,6 +118,22 @@ func (w *Workspace) Repo(name string) *Repo {
 // Load reads the workspace rooted at root. The workspace comes back even
 // with errors so the diagnostics can be printed with their source.
 func Load(root string) (*Workspace, hcl.Diagnostics) {
+	w, diags := LoadConfig(root)
+	if diags.HasErrors() {
+		return w, diags
+	}
+	for _, r := range w.Repos {
+		diags = append(diags, w.loadRepo(r)...)
+	}
+	sort.Slice(w.Targets, func(i, j int) bool {
+		return label.Compare(w.Targets[i].Label, w.Targets[j].Label) < 0
+	})
+	return w, diags
+}
+
+// LoadConfig reads the workspace's everything.hcl files and finds its
+// repos, but none of their BUILD.hcl.
+func LoadConfig(root string) (*Workspace, hcl.Diagnostics) {
 	w := &Workspace{parser: hclparse.NewParser()}
 	abs, err := realDir(root)
 	if err != nil {
@@ -121,15 +150,6 @@ func Load(root string) (*Workspace, hcl.Diagnostics) {
 			w.Repos = append(w.Repos, r)
 		}
 	}
-	if diags.HasErrors() {
-		return w, diags
-	}
-	for _, r := range w.Repos {
-		diags = append(diags, w.loadRepo(r)...)
-	}
-	sort.Slice(w.Targets, func(i, j int) bool {
-		return label.Compare(w.Targets[i].Label, w.Targets[j].Label) < 0
-	})
 	return w, diags
 }
 
@@ -268,7 +288,7 @@ func readRule(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) (*Rule, hcl.Dia
 	if !hclsyntax.ValidIdentifier(kind) || kind == "locals" {
 		return nil, append(diags, errorAt(b.LabelRanges[0], "Invalid rule name", "%q can't be a kind: it has to be an identifier other than locals.", kind))
 	}
-	if builtinKinds[kind] {
+	if fixedKinds[kind] {
 		return nil, append(diags, errorAt(b.LabelRanges[0], "Invalid rule name", "%q is a built-in kind.", kind))
 	}
 	rule := &Rule{Kind: kind, Range: b.DefRange(), set: map[string]bool{}}

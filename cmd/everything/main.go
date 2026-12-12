@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 
 	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/gen"
 	"github.com/zoctl/everything/internal/graph"
 	"github.com/zoctl/everything/internal/label"
 )
@@ -32,6 +33,7 @@ Commands:
   rdeps     list what depends on the patterns' targets, directly or not
   path      print the shortest dependency chain from one target to another
   graph     print the patterns' targets and everything they depend on
+  gen       write BUILD.hcl targets for the Go packages in the workspace
   version   print the version
 
 Patterns:
@@ -97,6 +99,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return a.path(rest)
 	case "graph":
 		return a.graph(rest)
+	case "gen":
+		return a.gen(rest)
 	case "version":
 		fmt.Fprintln(stdout, "everything", version)
 		return 0
@@ -148,15 +152,24 @@ func flagExit(err error) int {
 	return 2
 }
 
+// root returns the workspace's directory, printing why when there's none.
+func (a *app) root() (string, bool) {
+	if a.workspace != "" {
+		return a.workspace, true
+	}
+	root, err := build.Find(a.cwd)
+	if err != nil {
+		fmt.Fprintln(a.stderr, "everything:", err)
+		return "", false
+	}
+	return root, true
+}
+
 // load reads the workspace and checks its graph, printing what's wrong.
 func (a *app) load() (*build.Workspace, *graph.Graph, bool) {
-	root := a.workspace
-	if root == "" {
-		var err error
-		if root, err = build.Find(a.cwd); err != nil {
-			fmt.Fprintln(a.stderr, "everything:", err)
-			return nil, nil, false
-		}
+	root, ok := a.root()
+	if !ok {
+		return nil, nil, false
 	}
 	w, diags := build.Load(root)
 	if diags.HasErrors() {
@@ -368,6 +381,71 @@ func (a *app) path(args []string) int {
 		return a.fail(err)
 	}
 	return 0
+}
+
+func (a *app) gen(args []string) int {
+	fs := a.flags("gen", "[-check] [dirs]", `Writes go_module, go_library, go_binary and go_test targets into each
+package's BUILD.hcl from its go.mod and Go files, with deps from the
+imports, across every repo in the workspace. Other targets and comments
+stay; "# keep" on a target or on its srcs or deps leaves it alone. With
+dirs, only BUILD.hcl files at or below them change. Then it loads the
+workspace and checks it.`)
+	check := fs.Bool("check", false, "change nothing; list the BUILD.hcl files that are out of date and exit 1 if any are")
+	dirs, err := parse(fs, args)
+	if err != nil {
+		return flagExit(err)
+	}
+	root, ok := a.root()
+	if !ok {
+		return 1
+	}
+	var opts gen.Options
+	for _, d := range dirs {
+		dir, err := filepath.EvalSymlinks(abs(a.cwd, d))
+		if err != nil {
+			return a.fail(err)
+		}
+		opts.Dirs = append(opts.Dirs, dir)
+	}
+	w, res, diags := gen.Run(root, opts)
+	if diags.HasErrors() {
+		a.printDiags(w, diags)
+		return 1
+	}
+	for _, warn := range res.Warnings {
+		fmt.Fprintln(a.stderr, "everything gen:", a.rel(w.Root, warn))
+	}
+	for _, c := range res.Changes {
+		verb := "write"
+		switch {
+		case *check:
+			verb = "stale"
+		case c.Delete:
+			verb = "remove"
+		case c.Old == nil:
+			verb = "new"
+		}
+		fmt.Fprintf(a.stdout, "%-6s %s\n", verb, a.rel(w.Root, c.Path))
+	}
+	if *check {
+		if len(res.Changes) > 0 {
+			fmt.Fprintf(a.stderr, "everything gen: %d BUILD.hcl out of date; run everything gen\n", len(res.Changes))
+			return 1
+		}
+		return 0
+	}
+	if err := gen.Apply(res.Changes); err != nil {
+		return a.fail(err)
+	}
+	if _, _, ok := a.load(); !ok {
+		return 1
+	}
+	return 0
+}
+
+// rel shortens absolute paths under root in s.
+func (a *app) rel(root, s string) string {
+	return strings.ReplaceAll(s, root+string(filepath.Separator), "")
 }
 
 func (a *app) graph(args []string) int {

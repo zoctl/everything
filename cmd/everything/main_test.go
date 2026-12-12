@@ -166,3 +166,38 @@ func TestFailures(t *testing.T) {
 		t.Errorf("dangling dep: %d %s", code, errs)
 	}
 }
+
+func TestGen(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"everything.hcl": "",
+		"go.mod":         "module example.com/x\n",
+		"a/a.go":         "package a\n",
+		"cmd/x/main.go":  "package main\n\nimport _ \"example.com/x/a\"\n\nfunc main() {}\n",
+	} {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, errs, code := everything(t, "-C", dir, "gen", "-check"); code != 1 || out != "stale  BUILD.hcl\nstale  a/BUILD.hcl\nstale  cmd/x/BUILD.hcl\n" {
+		t.Errorf("gen -check = %d %q, stderr %q", code, out, errs)
+	}
+	// Only a: its go_mod dep dangles until the root's BUILD.hcl is written.
+	if out, errs, code := everything(t, "-C", filepath.Join(dir, "a"), "gen", "."); code != 1 || out != "new    a/BUILD.hcl\n" || !strings.Contains(errs, "//a:a refers to //:go_mod, but // has no targets") {
+		t.Errorf("gen . = %d %q, stderr %q", code, out, errs)
+	}
+	if out, errs, code := everything(t, "-C", dir, "gen"); code != 0 || out != "new    BUILD.hcl\nnew    cmd/x/BUILD.hcl\n" {
+		t.Errorf("gen = %d %q, stderr %q", code, out, errs)
+	}
+	if out, _, code := everything(t, "-C", dir, "deps", "//cmd/x"); code != 0 || out != "//:go_mod\n//a:a\n" {
+		t.Errorf("deps //cmd/x = %d %q", code, out)
+	}
+	if out, errs, code := everything(t, "-C", dir, "gen", "-check"); code != 0 || out != "" {
+		t.Errorf("gen -check after gen = %d %q, stderr %q", code, out, errs)
+	}
+}

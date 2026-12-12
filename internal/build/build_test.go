@@ -239,7 +239,8 @@ func TestErrors(t *testing.T) {
 		want  []string
 	}{
 		{"unknown kind", map[string]string{"BUILD.hcl": `genrul "x" {}`}, []string{"Unknown kind", `Did you mean "genrule"?`}},
-		{"undeclared kind", map[string]string{"BUILD.hcl": `go_binary "x" {}`}, []string{"declare it with rule \"go_binary\""}},
+		{"undeclared kind", map[string]string{"BUILD.hcl": `rust_binary "x" {}`}, []string{"declare it with rule \"rust_binary\""}},
+		{"fixed kind rule", map[string]string{"everything.hcl": `rule "genrule" {}`}, []string{`"genrule" is a built-in kind`}},
 		{"duplicate target", map[string]string{"BUILD.hcl": "group \"x\" {}\ngroup \"x\" {}"}, []string{"Duplicate target", "//:x is already defined at BUILD.hcl:1"}},
 		{"unsupported attr", map[string]string{"BUILD.hcl": `group "x" { visibility = ["//..."] }`}, []string{"Unsupported argument", "not visibility"}},
 		{"top-level attr", map[string]string{"BUILD.hcl": `x = 1`}, []string{"takes only blocks"}},
