@@ -339,6 +339,19 @@ test "late" {
 	if _, errs, code := everything(t, "-C", ws, "build"); code != 2 || !strings.Contains(errs, "Usage: everything build") {
 		t.Errorf("build without patterns = %d %q", code, errs)
 	}
+	// The build ran gc once; what it just used stays at any limit.
+	if _, err := os.Stat(filepath.Join(dir, "cache", "gc")); err != nil {
+		t.Errorf("no gc after build: %v", err)
+	}
+	out, errs, code = everything(t, "gc", "-n", "-size", "0")
+	if code != 0 || !strings.Contains(out, "limit 0 B; would remove 0 entries") || !strings.Contains(out, "used in the last hour") {
+		t.Errorf("gc -n -size 0 = %d %q, stderr %q", code, out, errs)
+	}
+	t.Setenv("EVERYTHING_CACHE_SIZE", "lots")
+	if _, errs, code := everything(t, "gc"); code != 1 || !strings.Contains(errs, "EVERYTHING_CACHE_SIZE") {
+		t.Errorf("gc with a bad EVERYTHING_CACHE_SIZE = %d, stderr %q", code, errs)
+	}
+	t.Setenv("EVERYTHING_CACHE_SIZE", "")
 	if _, _, code := everything(t, "-C", ws, "clean", "-cache"); code != 0 {
 		t.Errorf("clean -cache = %d", code)
 	}

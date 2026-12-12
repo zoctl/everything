@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/zoctl/everything/internal/gc"
 )
 
 // scanFormat changes whenever what readGoFile keeps does, so caches
@@ -48,6 +50,7 @@ func openCache(dir, root string) *scanCache {
 		return c
 	}
 	defer f.Close()
+	gc.Touch(c.file, nil)
 	var hdr int
 	d := gob.NewDecoder(f)
 	if d.Decode(&hdr) != nil || hdr != scanFormat || d.Decode(&c.old) != nil {

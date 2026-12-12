@@ -348,6 +348,28 @@ n` runs `n` actions at once, one per CPU by default. Both exit 1 when
 anything failed. `everything clean` removes `.everything`, and `clean
 -cache` the cache too.
 
+### The cache
+
+The cache holds blobs (`cas/`), action results (`ac/`), unpacked
+toolchains (`toolchains/`) and their caches (`caches/`, `GOCACHE` for
+go), the Go module cache (`gomod/`) and each workspace's scan of its Go
+files (`scan/`). Using any of them marks it used, and `build`, `test`,
+`fetch` and `lock` trim the cache to its limit, at most once an hour:
+the least recently used go first, a blob, an action result, a scan, or
+a whole toolchain, its caches or the module cache at a time. What was
+used in the last hour stays at any limit, since a build running beside
+it may still need it, and what dead builds left in `tmp/` and
+`sandbox/` goes after a day. Nothing breaks when an entry goes: an
+action whose results are gone runs again, and the rest is fetched or
+made again. go trims its own `GOCACHE` of what it hasn't used in five
+days.
+
+The limit is `$EVERYTHING_CACHE_SIZE`, `10G` by default (`500M`,
+`1.5GiB`, bytes, or `off`). `everything gc` trims it now: `-size` for
+another limit (`0` leaves only the last hour's), `-n` to print what
+would go, `-v` to print what went. Outs hard-linked into a workspace's
+`.everything/out` keep their blob's space until `clean` removes them.
+
 ## Labels and patterns
 
 ```
@@ -377,6 +399,7 @@ everything fetch   patterns
 everything build   [-j n] [-k] [-sandbox=false] patterns
 everything test    [-j n] [-k] [-sandbox=false] patterns
 everything clean   [-cache]
+everything gc      [-size n] [-n] [-v]
 everything init    [dir]
 everything lock    [-upgrade]
 ```

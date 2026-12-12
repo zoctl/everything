@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/reapi"
 )
 
@@ -37,10 +38,15 @@ func (s *Store) path(kind string, d reapi.Digest) string {
 	return filepath.Join(s.dir, kind, d.Hash[:2], d.Hash)
 }
 
-// Has reports whether the blob d is in the store.
+// Has reports whether the blob d is in the store, and marks it used.
 func (s *Store) Has(d reapi.Digest) bool {
-	fi, err := os.Stat(s.path("cas", d))
-	return err == nil && fi.Size() == d.Size
+	p := s.path("cas", d)
+	fi, err := os.Stat(p)
+	if err != nil || fi.Size() != d.Size {
+		return false
+	}
+	gc.Touch(p, fi)
+	return true
 }
 
 // Put stores b.
@@ -146,7 +152,9 @@ func (s *Store) Link(d reapi.Digest, dst string, executable bool) error {
 		// Hard links share their mode, so executables have their own copy.
 		src += ".x"
 		mode = 0o555
-		if _, err := os.Stat(src); err != nil {
+		if fi, err := os.Stat(src); err == nil {
+			gc.Touch(src, fi)
+		} else {
 			if err := s.write(src, mode, func(w io.Writer) error { return copyFrom(w, s.path("cas", d)) }); err != nil {
 				return err
 			}
@@ -179,13 +187,15 @@ func copyFrom(w io.Writer, name string) error {
 // Action returns the cached result of the action whose digest is key,
 // nil when there's none.
 func (s *Store) Action(key reapi.Digest) (*reapi.ActionResult, error) {
-	b, err := os.ReadFile(s.path("ac", key))
+	p := s.path("ac", key)
+	b, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	gc.Touch(p, nil)
 	r, err := reapi.UnmarshalActionResult(b)
 	if err != nil {
 		return nil, fmt.Errorf("action cache %s: %w", key, err)

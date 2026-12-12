@@ -118,6 +118,7 @@ they need the same way. It prints each toolchain's version.`)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	defer a.autoGC(cache)
 	if err := a.fetcher(cache).Lock(ctx, w, *upgrade); err != nil {
 		return a.fail(err)
 	}

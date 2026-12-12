@@ -83,6 +83,7 @@ modules are fetched first, as everything fetch does.`
 	if err != nil {
 		return a.fail(err)
 	}
+	defer a.autoGC(dir)
 	state := filepath.Join(w.Root, stateDir)
 	if err := os.MkdirAll(state, 0o755); err != nil {
 		return a.fail(err)
@@ -163,6 +164,7 @@ first, say before going offline.`)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	defer a.autoGC(dir)
 	tools, err := a.fetcher(dir).All(ctx, w, g, roots)
 	if err != nil {
 		return a.fail(err)
@@ -268,7 +270,7 @@ func plural(n int, word string) string {
 
 func (a *app) clean(args []string) int {
 	fs := a.flags("clean", "[-cache]", "Removes the workspace's .everything: the outs builds put there.")
-	all := fs.Bool("cache", false, "remove the cache too, which every workspace shares")
+	all := fs.Bool("cache", false, "remove the cache too, which every workspace shares (everything gc trims it instead)")
 	rest, err := parse(fs, args)
 	if err != nil {
 		return flagExit(err)

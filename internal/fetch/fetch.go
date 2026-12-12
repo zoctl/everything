@@ -27,6 +27,7 @@ import (
 	"sync"
 
 	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/graph"
 	"github.com/zoctl/everything/internal/label"
 )
@@ -175,6 +176,7 @@ func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchai
 		sum = got
 	}
 	dir := filepath.Join(f.Dir, "toolchains", sum)
+	gc.Touch(dir, nil)
 	out := &Toolchain{
 		Toolchain: tc,
 		Dir:       dir,
@@ -193,6 +195,7 @@ func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchai
 			return nil, err
 		}
 	}
+	gc.Touch(out.cacheDir, nil)
 	return out, nil
 }
 
@@ -440,18 +443,7 @@ func readOnly(dir string) error {
 }
 
 // RemoveAll removes dir, read-only directories in it too.
-func RemoveAll(dir string) error {
-	if os.RemoveAll(dir) == nil {
-		return nil
-	}
-	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			os.Chmod(p, 0o755)
-		}
-		return nil
-	})
-	return os.RemoveAll(dir)
-}
+func RemoveAll(dir string) error { return gc.RemoveAll(dir) }
 
 // GoModules downloads the modules the go.mod in dir needs into modCache,
 // with the network, the host's GOPROXY and the go toolchain. go checks
@@ -472,6 +464,7 @@ func (f *Fetcher) GoModules(ctx context.Context, tc *Toolchain, modCache, dir st
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%d\x00%s\x00%s", tc.SHA256, len(mod), mod, sum)
 	marker := filepath.Join(modCache, ".everything", hex.EncodeToString(h.Sum(nil)))
+	defer gc.Touch(filepath.Dir(marker), nil) // the module cache's last use
 	f.mu.Lock()
 	seen := f.done[marker]
 	f.mu.Unlock()
