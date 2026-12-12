@@ -1,0 +1,6 @@
+/bin/
+/build/
+
+# Agent instructions stay local.
+AGENTS.md
+CLAUDE.md
