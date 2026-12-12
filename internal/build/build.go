@@ -47,7 +47,10 @@ type Target struct {
 	Cmd   string
 	Env   map[string]string
 	Tags  []string
-	Range hcl.Range
+	// Toolchains name the workspace's toolchain blocks whose tools cmd
+	// runs.
+	Toolchains []string
+	Range      hcl.Range
 }
 
 // RefsOf returns the labels t refers to as kind, in order.
@@ -327,7 +330,7 @@ func ready(a *hclsyntax.Attribute, todo map[string]*hclsyntax.Attribute) bool {
 	return true
 }
 
-var targetAttrs = map[string]bool{"srcs": true, "deps": true, "outs": true, "tools": true, "cmd": true, "env": true, "tags": true}
+var targetAttrs = map[string]bool{"srcs": true, "deps": true, "outs": true, "tools": true, "toolchains": true, "cmd": true, "env": true, "tags": true}
 
 // target reads one target block and fills in its rule's defaults.
 func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl.Diagnostics) {
@@ -358,7 +361,7 @@ func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl
 	set := map[string]bool{}
 	for _, a := range sortedAttrs(b.Body) {
 		if !targetAttrs[a.Name] {
-			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A target takes srcs, deps, outs, tools, cmd, env and tags, not %s.", a.Name))
+			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A target takes srcs, deps, outs, tools, toolchains, cmd, env and tags, not %s.", a.Name))
 			continue
 		}
 		set[a.Name] = true
@@ -395,6 +398,10 @@ func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl
 			}
 		case "cmd":
 			t.Cmd, ds = evalString(a, ctx)
+		case "toolchains":
+			var ranges []hcl.Range
+			t.Toolchains, ranges, ds = evalStrings(a, ctx)
+			ds = append(ds, pl.w.checkToolchains(t.Toolchains, ranges, "toolchains")...)
 		case "env":
 			t.Env, ds = evalEnv(a, ctx)
 		case "tags":
@@ -428,6 +435,9 @@ func (pl *pkgLoader) applyRule(p *pending, rule *Rule, set map[string]bool) {
 	}
 	if !set["outs"] && rule.set["outs"] {
 		t.Outs, set["outs"] = append([]string(nil), rule.Outs...), true
+	}
+	if !set["toolchains"] && rule.set["toolchains"] {
+		t.Toolchains, set["toolchains"] = append([]string(nil), rule.Toolchains...), true
 	}
 	if !set["tags"] && rule.set["tags"] {
 		t.Tags = append([]string(nil), rule.Tags...)
@@ -464,7 +474,7 @@ func checkKind(t *Target, set map[string]bool) hcl.Diagnostics {
 			return hcl.Diagnostics{errorAt(t.Range, "Incomplete test", "A test needs cmd.")}
 		}
 	case KindGroup:
-		for _, a := range []string{"cmd", "outs", "tools", "env"} {
+		for _, a := range []string{"cmd", "outs", "tools", "toolchains", "env"} {
 			if set[a] {
 				return hcl.Diagnostics{errorAt(t.Range, "Invalid group", "A group takes only srcs, deps and tags, not %s.", a)}
 			}

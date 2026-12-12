@@ -39,6 +39,7 @@ type TargetJSON struct {
 	Deps       []string          `json:"deps,omitempty"`
 	Tools      []string          `json:"tools,omitempty"`
 	Outs       []string          `json:"outs,omitempty"`
+	Toolchains []string          `json:"toolchains,omitempty"`
 	Cmd        string            `json:"cmd,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	Tags       []string          `json:"tags,omitempty"`
@@ -56,6 +57,7 @@ func Target(t *build.Target) TargetJSON {
 		Deps:       strs(t.RefsOf(build.Dep)),
 		Tools:      strs(t.RefsOf(build.Tool)),
 		Outs:       t.Outs,
+		Toolchains: t.Toolchains,
 		Cmd:        t.Cmd,
 		Env:        t.Env,
 		Tags:       t.Tags,

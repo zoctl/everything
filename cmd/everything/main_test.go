@@ -1,12 +1,20 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/fetch"
 )
 
 // workspace writes a main repo with a lib repo beside it.
@@ -201,9 +209,17 @@ func TestGen(t *testing.T) {
 		t.Errorf("gen -check after gen = %d %q, stderr %q", code, out, errs)
 	}
 
-	// What gen wrote builds and tests with the Go kinds' own cmds.
-	t.Setenv("EVERYTHING_CACHE", filepath.Join(t.TempDir(), "cache"))
-	out, errs, code := everything(t, "-C", dir, "build", "//...")
+	// What gen wrote builds and tests with the Go kinds' own cmds and a
+	// go toolchain, here one running the host's go, which only works
+	// outside the sandbox. make examples runs a real one in it.
+	goTC := hostGo(t)
+	if err := os.WriteFile(filepath.Join(dir, "everything.hcl"), []byte(goTC), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(t.TempDir(), "cache")
+	t.Cleanup(func() { fetch.RemoveAll(cache) }) // toolchains are read-only
+	t.Setenv("EVERYTHING_CACHE", cache)
+	out, errs, code := everything(t, "-C", dir, "build", "-sandbox=false", "//...")
 	if code != 0 || out != ".everything/out/cmd/x/x\n" || !strings.Contains(errs, "everything: 2 actions: 2 ran, 0 cached") {
 		t.Fatalf("build //... = %d %q, stderr %q", code, out, errs)
 	}
@@ -215,10 +231,35 @@ func TestGen(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(dir, "a", "a_test.go"), []byte("package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n"), 0o644)
 	everything(t, "-C", dir, "gen")
-	out, errs, code = everything(t, "-C", dir, "test", "//...")
-	if code != 0 || !strings.HasPrefix(out, "PASS   //a:a_test ") || !strings.Contains(errs, "2 cached; 1 test: 1 passed") {
+	out, errs, code = everything(t, "-C", dir, "test", "-sandbox=false", "//...")
+	// Nothing is cached without the sandbox.
+	if code != 0 || !strings.HasPrefix(out, "PASS   //a:a_test ") || !strings.Contains(errs, "0 cached; 1 test: 1 passed") {
 		t.Errorf("test //... = %d %q, stderr %q", code, out, errs)
 	}
+}
+
+// hostGo returns a toolchain "go" block whose archive has a go that
+// runs the host's.
+func hostGo(t *testing.T) string {
+	t.Helper()
+	goroot, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Skipf("no go: %v", err)
+	}
+	script := "#!/bin/sh\nexec '" + filepath.Join(strings.TrimSpace(string(goroot)), "bin", "go") + "' \"$@\"\n"
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+	tw.WriteHeader(&tar.Header{Name: "go/bin/go", Mode: 0o755, Size: int64(len(script)), Typeflag: tar.TypeReg})
+	tw.Write([]byte(script))
+	tw.Close()
+	zw.Close()
+	archive := filepath.Join(t.TempDir(), "go.tar.gz")
+	if err := os.WriteFile(archive, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return fmt.Sprintf("toolchain \"go\" {\n  url = \"file://%s\"\n  sha256 = { %s = \"%x\" }\n}\n", archive, build.Platform(), sum)
 }
 
 func TestBuild(t *testing.T) {

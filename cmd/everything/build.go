@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/zoctl/everything/internal/cas"
+	"github.com/zoctl/everything/internal/fetch"
 	exec "github.com/zoctl/everything/internal/run"
 )
 
@@ -47,9 +49,16 @@ and their paths are printed.`
 A test passes when its cmd exits 0; one that passed stays passed until
 its inputs change.`
 	}
-	fs := a.flags(name, "[-j n] [-k] patterns", help)
+	help += `
+
+Actions run in an OS sandbox (sandbox-exec on macOS, namespaces on
+Linux) without the network, with /usr/bin, /bin and the toolchains they
+name on PATH, and nothing from the environment. Toolchains and Go
+modules are fetched first, as everything fetch does.`
+	fs := a.flags(name, "[-j n] [-k] [-sandbox=false] patterns", help)
 	jobs := fs.Int("j", 0, "actions at once (default one per CPU)")
 	keep := fs.Bool("k", false, "keep going after a failed action, running what doesn't need it")
+	box := fs.Bool("sandbox", true, "run actions in the OS sandbox; without it nothing they make is cached")
 	pats, err := parse(fs, args)
 	if err != nil {
 		return flagExit(err)
@@ -92,6 +101,8 @@ its inputs change.`
 		Jobs:      *jobs,
 		KeepGoing: *keep,
 		Test:      test,
+		Fetcher:   a.fetcher(dir),
+		NoSandbox: !*box,
 		Report:    func(ev exec.Event) { a.report(&n, ev) },
 	})
 	if err != nil {
@@ -111,6 +122,55 @@ its inputs change.`
 	fmt.Fprintln(a.stderr, n.summary(test))
 	if n.failed+n.skipped+n.tfailed+n.tskipped > 0 {
 		return 1
+	}
+	return 0
+}
+
+func (a *app) fetcher(dir string) *fetch.Fetcher {
+	return &fetch.Fetcher{Dir: dir, Log: func(format string, args ...any) {
+		fmt.Fprintf(a.stderr, format+"\n", args...)
+	}}
+}
+
+func (a *app) fetch(args []string) int {
+	fs := a.flags("fetch", "patterns", `Fetches what the patterns' targets need from the network, which their
+actions don't get: the toolchain archives they name, checked against
+their sha256, and the modules in their go_module targets' go.sum, with
+go mod download. build and test do it too; fetch lets the network go
+first, say before going offline.`)
+	pats, err := parse(fs, args)
+	if err != nil {
+		return flagExit(err)
+	}
+	if len(pats) == 0 {
+		fs.Usage()
+		return 2
+	}
+	w, g, ok := a.load()
+	if !ok {
+		return 1
+	}
+	roots, err := a.resolve(w, g, pats)
+	if err != nil {
+		return a.fail(err)
+	}
+	dir, err := cacheDir()
+	if err != nil {
+		return a.fail(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	tools, err := a.fetcher(dir).All(ctx, w, g, roots)
+	if err != nil {
+		return a.fail(err)
+	}
+	var names []string
+	for n := range tools.Toolchains {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(a.stdout, "%s %s\n", n, tools.Toolchains[n].Root)
 	}
 	return 0
 }
@@ -227,7 +287,7 @@ func (a *app) clean(args []string) int {
 		dirs = append(dirs, d)
 	}
 	for _, d := range dirs {
-		if err := os.RemoveAll(d); err != nil {
+		if err := fetch.RemoveAll(d); err != nil {
 			return a.fail(err)
 		}
 	}

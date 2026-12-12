@@ -11,6 +11,7 @@ import (
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/graph"
 	"github.com/zoctl/everything/internal/label"
+	"github.com/zoctl/everything/internal/sandbox"
 )
 
 func write(t *testing.T, dir string, files map[string]string) {
@@ -105,6 +106,28 @@ genrule "tool" {
 	return dir
 }
 
+// noSandbox runs actions without the OS sandbox, for the tests that
+// don't need one.
+var noSandbox bool
+
+// needSandbox skips t where there's no sandbox, unless
+// EVERYTHING_REQUIRE_SANDBOX is set, as CI does.
+func needSandbox(t *testing.T) {
+	t.Helper()
+	if err := sandbox.Check(t.TempDir()); err != nil {
+		if os.Getenv("EVERYTHING_REQUIRE_SANDBOX") != "" {
+			t.Fatalf("no sandbox: %v", err)
+		}
+		t.Skipf("no sandbox here: %v", err)
+	}
+}
+
+// noSandboxFor runs t's actions without the sandbox.
+func noSandboxFor(t *testing.T) {
+	noSandbox = true
+	t.Cleanup(func() { noSandbox = false })
+}
+
 type result struct {
 	outs   []string
 	events map[string]Event
@@ -135,6 +158,7 @@ func build1(t *testing.T, dir string, test, keepGoing bool, patterns ...string) 
 	}
 	res := result{events: map[string]Event{}}
 	res.outs, res.err = Run(context.Background(), w, g, roots, Options{
+		NoSandbox: noSandbox,
 		Store:     s,
 		Out:       filepath.Join(dir, "ws", ".everything", "out"),
 		Jobs:      4,
@@ -167,6 +191,7 @@ func want(t *testing.T, r result, w map[string]Status) {
 }
 
 func TestBuild(t *testing.T) {
+	needSandbox(t)
 	dir := fixture(t)
 	r := build1(t, dir, false, false, "//app:both")
 	if r.err != nil {
@@ -198,6 +223,7 @@ func TestBuild(t *testing.T) {
 }
 
 func TestTest(t *testing.T) {
+	needSandbox(t)
 	dir := fixture(t)
 	r := build1(t, dir, true, false, "//app:check", "//app:broken", "//app:through_deps")
 	want(t, r, map[string]Status{"@lib//:tool": Ran, "//gen:upper": Ran, "//app:both": Ran, "//app:check": Ran, "//app:broken": Failed, "//app:through_deps": Ran})
@@ -213,6 +239,7 @@ func TestTest(t *testing.T) {
 }
 
 func TestFailures(t *testing.T) {
+	needSandbox(t)
 	dir := fixture(t)
 	r := build1(t, dir, false, true, "//app:after", "//app:lazy", "//gen:peek")
 	want(t, r, map[string]Status{"//app:fail": Failed, "//app:after": Skipped, "//app:lazy": Failed, "//gen:peek": Failed})
@@ -225,6 +252,7 @@ func TestFailures(t *testing.T) {
 }
 
 func TestPlanErrors(t *testing.T) {
+	noSandboxFor(t)
 	dir := fixture(t)
 	write(t, dir, map[string]string{
 		"ws/everything.hcl":         "repo \"lib\" { path = \"../lib\" }\nrule \"made\" {}\nrule \"check\" { test = true }\n",

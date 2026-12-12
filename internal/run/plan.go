@@ -2,13 +2,14 @@ package run
 
 import (
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/fetch"
 	"github.com/zoctl/everything/internal/graph"
 	"github.com/zoctl/everything/internal/label"
 	"github.com/zoctl/everything/internal/reapi"
@@ -215,10 +216,19 @@ func rel(dir, target string) string {
 }
 
 // command returns the Command n runs: sh -c cmd in its package's
-// directory, with the target's env, $SRCS, $OUTS, $OUT (with one out)
-// and PATH, all of it part of the cache key.
-func (n *node) command() *reapi.Command {
-	env := map[string]string{"PATH": os.Getenv("PATH")}
+// directory, with SystemPath, its toolchains' env, the target's env,
+// $SRCS, $OUTS and $OUT (with one out). Its platform is the OS, the
+// architecture and each toolchain's key. All of it is the cache key.
+func (n *node) command(tools *fetch.Tools) *reapi.Command {
+	env := map[string]string{"PATH": SystemPath}
+	plat := map[string]string{"OSFamily": osFamily(runtime.GOOS), "ISA": isa(runtime.GOARCH)}
+	for _, name := range n.t.Toolchains {
+		tc := tools.Toolchains[name]
+		for k, v := range tc.Env {
+			env[k] = v
+		}
+		plat["toolchain:"+name] = tc.Key
+	}
 	for k, v := range n.t.Env {
 		env[k] = v
 	}
@@ -240,6 +250,33 @@ func (n *node) command() *reapi.Command {
 	for _, k := range names {
 		c.Env = append(c.Env, reapi.EnvVar{Name: k, Value: env[k]})
 	}
+	for k, v := range plat {
+		c.Platform = append(c.Platform, reapi.Property{Name: k, Value: v})
+	}
+	sort.Slice(c.Platform, func(i, j int) bool { return c.Platform[i].Name < c.Platform[j].Name })
 	sort.Strings(c.OutputPaths)
 	return c
+}
+
+// osFamily and isa name the platform as the Remote Execution API's
+// lexicon does.
+func osFamily(goos string) string {
+	if goos == "darwin" {
+		return "macos"
+	}
+	return goos
+}
+
+func isa(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "x86-64"
+	case "386":
+		return "x86-32"
+	case "arm64":
+		return "arm-a64"
+	case "arm":
+		return "arm-a32"
+	}
+	return goarch
 }

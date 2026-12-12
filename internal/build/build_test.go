@@ -256,7 +256,22 @@ func TestErrors(t *testing.T) {
 		{"reserved name", map[string]string{"BUILD.hcl": `group "all" {}`}, []string{"kept for patterns"}},
 		{"missing repo", map[string]string{"everything.hcl": `repo "x" { path = "nope" }`}, []string{"Missing repo", `repo "x"`}},
 		{"rule shadows builtin", map[string]string{"everything.hcl": `rule "genrule" {}`}, []string{"is a built-in kind"}},
-		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo and rule blocks"}},
+		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule and toolchain blocks"}},
+		{"toolchain without sha256", map[string]string{"everything.hcl": `toolchain "go" { version = "1.26.0" }`}, []string{`toolchain "go" needs sha256`}},
+		{"toolchain without url", map[string]string{"everything.hcl": `toolchain "node" { sha256 = {} }`}, []string{`toolchain "node" needs a url`}},
+		{"bad sha256", map[string]string{"everything.hcl": `toolchain "go" {
+  version = "1"
+  sha256 = { linux_amd64 = "abc" }
+}`}, []string{`isn't 64 hex digits`}},
+		{"unknown toolchain", map[string]string{"everything.hcl": "", "BUILD.hcl": `genrule "g" {
+  outs       = ["g"]
+  cmd        = "true"
+  toolchains = ["rust"]
+}`}, []string{`there's no toolchain "rust"`}},
+		{"group with toolchains", map[string]string{"everything.hcl": `toolchain "t" {
+  url    = "https://example.com/t.tar.gz"
+  sha256 = {}
+}`, "BUILD.hcl": `group "g" { toolchains = ["t"] }`}, []string{"not toolchains"}},
 		{"env name", map[string]string{"BUILD.hcl": `genrule "x" {
   outs = ["a"]
   cmd  = "x"

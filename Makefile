@@ -52,11 +52,12 @@ examples: build
 	bin/everything -w examples/monorepo path //app:server @shared//proto:api
 	bin/everything -w examples/go gen -check
 	bin/everything -w examples/go deps //cmd/hello
-	EVERYTHING_CACHE=$(CURDIR)/build/cache bin/everything -w examples/go test //...
+	EVERYTHING_CACHE=$(CURDIR)/build/.cache bin/everything -w examples/go test //...
 
 check:
-	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo 'gofmt needed'; exit 1; }
+	@test -z "$$(gofmt -l $$(git ls-files -co --exclude-standard '*.go'))" || { gofmt -l $$(git ls-files -co --exclude-standard '*.go'); echo 'gofmt needed'; exit 1; }
 	$(MAKE) --no-print-directory vet test cross examples
 
 clean:
+	@chmod -R u+w build 2>/dev/null || true
 	rm -rf bin build dist

@@ -33,6 +33,8 @@ func TestWire(t *testing.T) {
 			WorkingDirectory: "pkg",
 			OutputPaths:      []string{"out"},
 		}).Marshal(), "0a0273680a00" + "12030a0141" + "3203706b67" + "3a036f7574"},
+		{"platform", (&Command{Platform: Platform{{Name: "OSFamily", Value: "linux"}}}).Marshal(),
+			"2a13" + "0a11" + "0a084f5346616d696c79" + "12056c696e7578"},
 		{"action", (&Action{CommandDigest: d, InputRootDigest: d, Timeout: 1500 * time.Millisecond}).Marshal(),
 			"0a07" + "0a02616210ac02" + "1207" + "0a02616210ac02" + "3208" + "0801" + "1080cab5ee01"},
 	}

@@ -53,12 +53,20 @@ type Directory struct {
 // An EnvVar is one of a Command's environment variables.
 type EnvVar struct{ Name, Value string }
 
+// A Property is one of a Platform's name and value pairs.
+type Property struct{ Name, Value string }
+
+// A Platform is what an action needs of the machine running it, sorted
+// by name.
+type Platform []Property
+
 // A Command is what an action runs. Env is sorted by name, OutputPaths
 // sorted, and both, like the outputs, are relative to WorkingDirectory,
 // itself relative to the input root.
 type Command struct {
 	Arguments        []string
 	Env              []EnvVar
+	Platform         Platform
 	WorkingDirectory string
 	OutputPaths      []string
 }
@@ -174,8 +182,23 @@ func (c *Command) Marshal() []byte {
 		ve.str(2, v.Value)
 		e.bytes(2, ve)
 	}
+	if len(c.Platform) > 0 {
+		e.bytes(5, c.Platform.Marshal())
+	}
 	e.str(6, c.WorkingDirectory)
 	e.strs(7, c.OutputPaths)
+	return e
+}
+
+// Marshal encodes p.
+func (p Platform) Marshal() []byte {
+	var e enc
+	for _, pr := range p {
+		var pe enc
+		pe.str(1, pr.Name)
+		pe.str(2, pr.Value)
+		e.bytes(1, pe)
+	}
 	return e
 }
 

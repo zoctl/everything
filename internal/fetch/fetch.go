@@ -1,0 +1,487 @@
+// Package fetch gets what actions need from the network before any of
+// them run: toolchain archives, checked against their sha256 and
+// unpacked read-only into the cache, and the Go modules a go.sum names.
+// Actions themselves get no network.
+package fetch
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/graph"
+	"github.com/zoctl/everything/internal/label"
+)
+
+// A Fetcher fetches into a cache directory.
+type Fetcher struct {
+	Dir    string       // the cache directory
+	Client *http.Client // nil for one that also reads file:// URLs
+	// Log hears what's being fetched, one line at a time.
+	Log func(format string, args ...any)
+
+	mu   sync.Mutex
+	done map[string]bool
+}
+
+// A Toolchain is a toolchain as actions get it.
+type Toolchain struct {
+	*build.Toolchain
+	Dir  string   // the unpacked archive
+	Root string   // the unpacked archive, after strip
+	Dirs []string // what goes on PATH, absolute
+	// Key is what the cache key holds for it: everything about it that
+	// decides what its tools do.
+	Key string
+
+	cacheDir string
+}
+
+// Tools is what a set of actions needs fetched.
+type Tools struct {
+	Toolchains map[string]*Toolchain
+	// GoModCache is the module cache the go toolchain's actions read,
+	// "" when there's no go toolchain.
+	GoModCache string
+}
+
+// Env returns the variables tc's actions get outside their cache key:
+// its caches, and for go the module cache.
+func (t *Tools) Env(tc *Toolchain) []string {
+	var env []string
+	for _, c := range tc.Caches {
+		env = append(env, c+"="+filepath.Join(tc.CacheDir(), c))
+	}
+	if tc.Name == "go" && t.GoModCache != "" {
+		env = append(env, "GOMODCACHE="+t.GoModCache)
+	}
+	return env
+}
+
+// CacheDir returns the directory tc's caches go under: one per archive,
+// shared by every action using it.
+func (tc *Toolchain) CacheDir() string { return tc.cacheDir }
+
+func (f *Fetcher) log(format string, args ...any) {
+	if f.Log != nil {
+		f.Log(format, args...)
+	}
+}
+
+func (f *Fetcher) client() *http.Client {
+	if f.Client != nil {
+		return f.Client
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.RegisterProtocol("file", http.NewFileTransport(http.Dir("/")))
+	return &http.Client{Transport: tr}
+}
+
+// All fetches what the closure of roots needs: the toolchains its
+// targets name, and the modules of its go_module targets.
+func (f *Fetcher) All(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.Label) (*Tools, error) {
+	tools := &Tools{Toolchains: map[string]*Toolchain{}}
+	closure := g.Closure(roots)
+	var names []string
+	for _, l := range closure {
+		t := g.Target(l)
+		for _, n := range t.Toolchains {
+			if tools.Toolchains[n] != nil {
+				continue
+			}
+			btc := w.Toolchains[n]
+			if btc == nil {
+				return nil, fmt.Errorf("%s needs toolchain %q: declare it with toolchain %q { ... } in %s", l, n, n, filepath.Join(w.Root, build.ConfigFile))
+			}
+			tools.Toolchains[n] = nil
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		tc, err := f.Toolchain(ctx, w.Toolchains[n])
+		if err != nil {
+			return nil, err
+		}
+		tools.Toolchains[n] = tc
+	}
+	goTC := tools.Toolchains["go"]
+	if goTC == nil {
+		return tools, nil
+	}
+	tools.GoModCache = filepath.Join(f.Dir, "gomod")
+	for _, l := range closure {
+		t := g.Target(l)
+		if t.Kind != build.KindGoModule {
+			continue
+		}
+		dir := filepath.Join(w.Repo(l.Repo).Dir, filepath.FromSlash(l.Pkg))
+		if err := f.GoModules(ctx, goTC, tools.GoModCache, dir); err != nil {
+			return nil, fmt.Errorf("%s: %w", l, err)
+		}
+	}
+	return tools, nil
+}
+
+// Toolchain fetches and unpacks tc's archive, once per cache.
+func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchain, error) {
+	if tc.SHA256 == "" {
+		return nil, fmt.Errorf("toolchain %q has no sha256 for %s, this platform; add %s = \"...\" to its sha256", tc.Name, tc.Platform, tc.Platform)
+	}
+	dir := filepath.Join(f.Dir, "toolchains", tc.SHA256)
+	out := &Toolchain{
+		Toolchain: tc,
+		Dir:       dir,
+		Root:      filepath.Join(dir, filepath.FromSlash(tc.Strip)),
+		cacheDir:  filepath.Join(f.Dir, "caches", tc.SHA256),
+		Key:       fmt.Sprintf("sha256:%s strip:%s path:%s", tc.SHA256, tc.Strip, strings.Join(tc.Path, ":")),
+	}
+	for _, p := range tc.Path {
+		out.Dirs = append(out.Dirs, filepath.Join(out.Root, filepath.FromSlash(p)))
+	}
+	if _, err := os.Stat(dir); err != nil {
+		if err := f.unpackURL(ctx, tc, dir); err != nil {
+			return nil, fmt.Errorf("toolchain %q: %w", tc.Name, err)
+		}
+	}
+	if fi, err := os.Stat(out.Root); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("toolchain %q: its archive has no directory %s to strip", tc.Name, tc.Strip)
+	}
+	for _, c := range tc.Caches {
+		if err := os.MkdirAll(filepath.Join(out.cacheDir, c), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// unpackURL downloads tc's archive, checks it and unpacks it into dir.
+func (f *Fetcher) unpackURL(ctx context.Context, tc *build.Toolchain, dir string) error {
+	tmpDir := filepath.Join(f.Dir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return err
+	}
+	f.log("fetch %s", tc.URL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tc.URL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := f.client().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", tc.URL, resp.Status)
+	}
+	archive, err := os.CreateTemp(tmpDir, "archive")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(archive.Name())
+	defer archive.Close()
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(archive, h), resp.Body); err != nil {
+		return fmt.Errorf("%s: %w", tc.URL, err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != tc.SHA256 {
+		return fmt.Errorf("%s has sha256 %s, not the %s its toolchain block says", tc.URL, got, tc.SHA256)
+	}
+	tmp, err := os.MkdirTemp(tmpDir, "toolchain")
+	if err != nil {
+		return err
+	}
+	defer RemoveAll(tmp)
+	if err := unpack(archive, tmp); err != nil {
+		return fmt.Errorf("%s: %w", tc.URL, err)
+	}
+	if err := readOnly(tmp); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		if _, serr := os.Stat(dir); serr == nil {
+			return nil // another build unpacked it first
+		}
+		return err
+	}
+	return os.Chmod(dir, 0o555)
+}
+
+// unpack unpacks a .tar.gz, .tar or .zip into dir, by its first bytes.
+func unpack(f *os.File, dir string) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	br := bufio.NewReader(f)
+	magic, _ := br.Peek(4)
+	switch {
+	case bytes.HasPrefix(magic, []byte{0x1f, 0x8b}):
+		zr, err := gzip.NewReader(br)
+		if err != nil {
+			return err
+		}
+		return untar(zr, dir)
+	case bytes.HasPrefix(magic, []byte("PK\x03\x04")):
+		fi, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		return unzip(f, fi.Size(), dir)
+	default:
+		return untar(br, dir)
+	}
+}
+
+// within returns name's place under dir, or an error when it'd be
+// outside it.
+func within(dir, name string) (string, error) {
+	clean := path.Clean(strings.TrimPrefix(name, "./"))
+	if clean == "." {
+		return dir, nil
+	}
+	if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("%q is outside the archive", name)
+	}
+	return filepath.Join(dir, filepath.FromSlash(clean)), nil
+}
+
+func untar(r io.Reader, dir string) error {
+	tr := tar.NewReader(r)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		dst, err := within(dir, h.Name)
+		if err != nil {
+			return err
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			err = os.MkdirAll(dst, 0o755)
+		case tar.TypeReg:
+			err = writeFile(dst, tr, h.FileInfo().Mode())
+		case tar.TypeSymlink:
+			err = symlink(dir, dst, h.Linkname)
+		case tar.TypeLink:
+			var src string
+			if src, err = within(dir, h.Linkname); err == nil {
+				err = os.Link(src, dst)
+			}
+		default:
+			// Devices, FIFOs and the like have no place in a toolchain.
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func unzip(r io.ReaderAt, size int64, dir string) error {
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return err
+	}
+	for _, zf := range zr.File {
+		dst, err := within(dir, zf.Name)
+		if err != nil {
+			return err
+		}
+		mode := zf.Mode()
+		switch {
+		case mode.IsDir():
+			err = os.MkdirAll(dst, 0o755)
+		case mode&fs.ModeSymlink != 0:
+			var rc io.ReadCloser
+			if rc, err = zf.Open(); err == nil {
+				var target []byte
+				target, err = io.ReadAll(rc)
+				rc.Close()
+				if err == nil {
+					err = symlink(dir, dst, string(target))
+				}
+			}
+		default:
+			var rc io.ReadCloser
+			if rc, err = zf.Open(); err == nil {
+				err = writeFile(dst, rc, mode)
+				rc.Close()
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeFile(dst string, r io.Reader, mode fs.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644|mode.Perm()&0o111)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, r); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// symlink makes a link that stays inside dir.
+func symlink(dir, dst, target string) error {
+	if filepath.IsAbs(target) {
+		return fmt.Errorf("%s links outside the archive, to %s", dst, target)
+	}
+	resolved := filepath.Join(filepath.Dir(dst), filepath.FromSlash(target))
+	if r, err := filepath.Rel(dir, resolved); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s links outside the archive, to %s", dst, target)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.Symlink(target, dst)
+}
+
+// readOnly takes write permission off everything under dir, but dir
+// itself: renaming a directory takes writing its "..".
+func readOnly(dir string) error {
+	var dirs []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		switch {
+		case d.IsDir():
+			dirs = append(dirs, p)
+		case d.Type().IsRegular():
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			return os.Chmod(p, fi.Mode().Perm()&^0o222)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// Directories last, deepest first, or the walk couldn't finish.
+	for i := len(dirs) - 1; i >= 1; i-- {
+		if err := os.Chmod(dirs[i], 0o555); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RemoveAll removes dir, read-only directories in it too.
+func RemoveAll(dir string) error {
+	if os.RemoveAll(dir) == nil {
+		return nil
+	}
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			os.Chmod(p, 0o755)
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
+}
+
+// GoModules downloads the modules the go.mod in dir needs into modCache,
+// with the network, the host's GOPROXY and the go toolchain. go checks
+// each against go.sum, so what actions build from is what go.sum says.
+// It's done once per go.mod and go.sum.
+func (f *Fetcher) GoModules(ctx context.Context, tc *Toolchain, modCache, dir string) error {
+	mod, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		return err
+	}
+	sum, err := os.ReadFile(filepath.Join(dir, "go.sum"))
+	if errors.Is(err, fs.ErrNotExist) || len(bytes.TrimSpace(sum)) == 0 {
+		return nil // nothing to download
+	}
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%d\x00%s\x00%s", tc.SHA256, len(mod), mod, sum)
+	marker := filepath.Join(modCache, ".everything", hex.EncodeToString(h.Sum(nil)))
+	f.mu.Lock()
+	seen := f.done[marker]
+	f.mu.Unlock()
+	if seen {
+		return nil
+	}
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	}
+	f.log("fetch go modules for %s", filepath.Join(dir, "go.mod"))
+	cmd := exec.CommandContext(ctx, filepath.Join(tc.Root, "bin", "go"), "mod", "download")
+	cmd.Dir = dir
+	cmd.Env = goFetchEnv(os.Environ(), modCache)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("go mod download: %w\n%s", err, out)
+	}
+	if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	if f.done == nil {
+		f.done = map[string]bool{}
+	}
+	f.done[marker] = true
+	f.mu.Unlock()
+	return nil
+}
+
+// goFetchEnv is the host's environment for go mod download, minus what
+// would change what it fetches or where.
+func goFetchEnv(host []string, modCache string) []string {
+	var env []string
+	for _, kv := range host {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "GOMODCACHE", "GOFLAGS", "GOTOOLCHAIN", "GOWORK", "GOROOT", "GOPATH":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"GOMODCACHE="+modCache,
+		"GOFLAGS=-modcacherw",
+		"GOTOOLCHAIN=local",
+		"GOWORK=off",
+	)
+}

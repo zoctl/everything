@@ -1,7 +1,9 @@
 // Package run builds and tests targets. Each target with a cmd is one
 // action: sh -c cmd in its package's directory of an input root holding
 // only what it declares, cached by its REAPI action digest in a local
-// store. Actions run in parallel as the graph allows.
+// store. Actions run in parallel as the graph allows, each in an OS
+// sandbox without the network, with the system's /usr/bin and /bin and
+// the toolchains it names, and none of the host's environment.
 package run
 
 import (
@@ -9,22 +11,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/zoctl/everything/internal/build"
 	"github.com/zoctl/everything/internal/cas"
+	"github.com/zoctl/everything/internal/fetch"
 	"github.com/zoctl/everything/internal/graph"
 	"github.com/zoctl/everything/internal/label"
 	"github.com/zoctl/everything/internal/reapi"
+	"github.com/zoctl/everything/internal/sandbox"
 )
 
 // Options say how to run.
@@ -34,6 +37,14 @@ type Options struct {
 	Jobs      int    // actions at once; 0 for one per CPU
 	KeepGoing bool   // after a failed action, run what doesn't need it
 	Test      bool   // run the tests among the roots too
+	// Fetcher fetches the toolchains and Go modules actions need before
+	// any run.
+	Fetcher *fetch.Fetcher
+	// NoSandbox runs actions without the OS sandbox, for machines that
+	// can't make one. They still get only their inputs, toolchains and
+	// environment, but nothing stops them reaching for more, so what
+	// they make isn't cached.
+	NoSandbox bool
 	// Report is told about each action as it ends, one call at a time.
 	Report func(Event)
 }
@@ -58,13 +69,13 @@ type Event struct {
 	Err      error  // why it failed
 }
 
-// PassEnv are the variables actions get from the environment besides
-// PATH, outside the cache key: where things are and who's running, not
-// what gets made.
-var PassEnv = []string{
-	"HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM",
-	"GOCACHE", "GOMODCACHE", "GOPATH", "GOENV", "GOPROXY", "GOPRIVATE", "GONOPROXY", "GONOSUMDB",
-}
+// SystemPath is PATH in every action's key. The toolchains' directories
+// go in front of it when the action runs; their keys are in its
+// platform.
+const SystemPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+// NetworkTag on a target lets its action use the network.
+const NetworkTag = "requires-network"
 
 // Run runs the actions the roots need: every target with a cmd among
 // them and what they depend on, except tests, which run only when
@@ -96,7 +107,20 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 	if err := os.MkdirAll(sandboxes, 0o755); err != nil {
 		return nil, err
 	}
-	r := &runner{store: opts.Store, sandboxes: sandboxes, sources: map[string]file{}}
+	if !opts.NoSandbox && len(p.order) > 0 {
+		if err := sandbox.Check(sandboxes); err != nil {
+			return nil, fmt.Errorf("can't sandbox actions here (%v); -sandbox=false runs them without it, and without caching what they make", err)
+		}
+	}
+	f := opts.Fetcher
+	if f == nil {
+		f = &fetch.Fetcher{Dir: opts.Store.Dir()}
+	}
+	tools, err := f.All(ctx, w, g, roots)
+	if err != nil {
+		return nil, err
+	}
+	r := &runner{store: opts.Store, sandboxes: sandboxes, sources: map[string]file{}, tools: tools, noSandbox: opts.NoSandbox}
 	jobs := opts.Jobs
 	if jobs <= 0 {
 		jobs = runtime.NumCPU()
@@ -166,6 +190,8 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 type runner struct {
 	store     *cas.Store
 	sandboxes string
+	tools     *fetch.Tools
+	noSandbox bool
 
 	mu      sync.Mutex
 	sources map[string]file // by absolute path, path unset
@@ -216,7 +242,7 @@ func (r *runner) execute(ctx context.Context, n *node) Event {
 		f.path = in.path
 		files = append(files, f)
 	}
-	cmd := n.command()
+	cmd := n.command(r.tools)
 	key, err := r.key(cmd, files, n.dir)
 	if err != nil {
 		ev.Err = err
@@ -228,7 +254,7 @@ func (r *runner) execute(ctx context.Context, n *node) Event {
 		return ev
 	}
 	start := time.Now()
-	res, out, err := r.local(ctx, cmd, files)
+	res, out, err := r.local(ctx, n, cmd, files)
 	ev.Duration = time.Since(start)
 	ev.Output = out
 	switch {
@@ -237,9 +263,11 @@ func (r *runner) execute(ctx context.Context, n *node) Event {
 	case res.ExitCode != 0:
 		ev.Err = fmt.Errorf("exit status %d", res.ExitCode)
 	default:
-		if err := r.store.PutAction(key, res); err != nil {
-			ev.Err = err
-			return ev
+		if !r.noSandbox {
+			if err := r.store.PutAction(key, res); err != nil {
+				ev.Err = err
+				return ev
+			}
 		}
 		n.setResult(res)
 		ev.Status, ev.Output = Ran, nil
@@ -281,15 +309,17 @@ func (n *node) setResult(res *reapi.ActionResult) {
 
 // local runs cmd in a fresh sandbox holding files, and stores what it
 // makes. The output is its stdout and stderr as they came.
-func (r *runner) local(ctx context.Context, cmd *reapi.Command, files []file) (*reapi.ActionResult, []byte, error) {
+func (r *runner) local(ctx context.Context, n *node, cmd *reapi.Command, files []file) (*reapi.ActionResult, []byte, error) {
 	box, err := os.MkdirTemp(r.sandboxes, "a")
 	if err != nil {
 		return nil, nil, err
 	}
 	defer removeAll(box)
-	root, tmp := filepath.Join(box, "root"), filepath.Join(box, "tmp")
-	if err := os.Mkdir(tmp, 0o755); err != nil {
-		return nil, nil, err
+	root, tmp, home := filepath.Join(box, "root"), filepath.Join(box, "tmp"), filepath.Join(box, "home")
+	for _, d := range []string{tmp, home} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, f := range files {
 		dst := filepath.Join(root, filepath.FromSlash(f.path))
@@ -310,24 +340,42 @@ func (r *runner) local(ctx context.Context, cmd *reapi.Command, files []file) (*
 		return nil, nil, err
 	}
 
-	c := exec.CommandContext(ctx, cmd.Arguments[0], cmd.Arguments[1:]...)
-	c.Dir = wd
-	for _, k := range PassEnv {
-		if v, ok := os.LookupEnv(k); ok {
-			c.Env = append(c.Env, k+"="+v)
+	spec := sandbox.Spec{Args: cmd.Arguments, Dir: wd, Writable: []string{box}, Network: hasTag(n.t, NetworkTag)}
+	// Besides the key's environment: where the toolchains are, their
+	// caches, and a home and temporary directory of its own.
+	var dirs []string
+	for _, name := range n.t.Toolchains {
+		tc := r.tools.Toolchains[name]
+		dirs = append(dirs, tc.Dirs...)
+		spec.Readable = append(spec.Readable, tc.Dir)
+		if len(tc.Caches) > 0 {
+			spec.Writable = append(spec.Writable, tc.CacheDir())
+		}
+		spec.Env = append(spec.Env, r.tools.Env(tc)...)
+		if name == "go" && r.tools.GoModCache != "" {
+			if err := os.MkdirAll(r.tools.GoModCache, 0o755); err != nil {
+				return nil, nil, err
+			}
+			spec.Readable = append(spec.Readable, r.tools.GoModCache)
 		}
 	}
-	c.Env = append(c.Env, "TMPDIR="+tmp)
+	spec.Env = append(spec.Env, "HOME="+home, "TMPDIR="+tmp)
 	for _, v := range cmd.Env {
-		c.Env = append(c.Env, v.Name+"="+v.Value)
+		if v.Name == "PATH" && len(dirs) > 0 {
+			v.Value = strings.Join(dirs, string(os.PathListSeparator)) + string(os.PathListSeparator) + v.Value
+		}
+		spec.Env = append(spec.Env, v.Name+"="+v.Value)
+	}
+	var c *exec.Cmd
+	if r.noSandbox {
+		c = sandbox.Direct(ctx, spec)
+	} else if c, err = sandbox.Command(ctx, spec); err != nil {
+		return nil, nil, err
 	}
 	var stdout, stderr bytes.Buffer
 	all := &lockedBuffer{}
 	c.Stdout = multi{&stdout, all}
 	c.Stderr = multi{&stderr, all}
-	// The command's children go with it when it's stopped.
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
 	err = c.Run()
 	res := &reapi.ActionResult{}
 	var exit *exec.ExitError
@@ -385,17 +433,15 @@ func (r *runner) place(f reapi.OutputFile, dst string) error {
 
 // removeAll removes a sandbox, even one whose command left read-only
 // directories behind.
-func removeAll(dir string) {
-	if os.RemoveAll(dir) == nil {
-		return
-	}
-	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			os.Chmod(p, 0o755)
+func removeAll(dir string) { fetch.RemoveAll(dir) }
+
+func hasTag(t *build.Target, tag string) bool {
+	for _, x := range t.Tags {
+		if x == tag {
+			return true
 		}
-		return nil
-	})
-	os.RemoveAll(dir)
+	}
+	return false
 }
 
 type lockedBuffer struct {

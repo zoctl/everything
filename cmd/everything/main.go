@@ -34,6 +34,7 @@ Commands:
   path      print the shortest dependency chain from one target to another
   graph     print the patterns' targets and everything they depend on
   gen       write BUILD.hcl targets for the Go packages in the workspace
+  fetch     fetch the toolchains and Go modules the patterns' targets need
   build     run the actions the patterns' targets need, from the cache when it can
   test      build, then run the patterns' tests
   clean     remove the workspace's .everything (and with -cache, the cache)
@@ -108,6 +109,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return a.graph(rest)
 	case "gen":
 		return a.gen(rest)
+	case "fetch":
+		return a.fetch(rest)
 	case "build":
 		return a.build(rest, false)
 	case "test":

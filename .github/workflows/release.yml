@@ -19,7 +19,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: make check
+        env:
+          EVERYTHING_REQUIRE_SANDBOX: "1"
       - run: sh -n install.sh
 
   release:

@@ -59,10 +59,25 @@ repo "shared" {
   path = "../shared"            # relative to this file, or absolute
 }
 
+toolchain "go" {
+  version = "1.26.12"
+  sha256 = {
+    darwin_arm64 = "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d"
+    linux_amd64  = "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
+  }
+}
+
+toolchain "node" {
+  version = "22.12.0"
+  url     = "https://nodejs.org/dist/v${version}/node-v${version}-${os}-${replace(arch, "amd64", "x64")}.tar.gz"
+  sha256  = { linux_amd64 = "..." }
+  strip   = "node-v${version}-${os}-${replace(arch, "amd64", "x64")}"
+}
+
 rule "go_binary" {
   cmd   = "go build -o $OUT ."
-  tools = ["//tools:go"]
-  env   = { CGO_ENABLED = "0" }
+  tools = ["//tools:protoc"]
+  env   = { GOEXPERIMENT = "jsonv2" }
 }
 
 rule "go_test" {
@@ -71,12 +86,30 @@ rule "go_test" {
 }
 ```
 
-`repo` blocks only count in the workspace root. Each repo's own
-`everything.hcl` holds its rules and ignores, so a repo reads the same
-whether it's the workspace or a dependency of one. A `rule` declares a
-kind of target: its `cmd`, `outs`, `tools`, `env` and `tags` are
-defaults a target can override, and `env` merges, the target's keys
-winning.
+`repo` and `toolchain` blocks only count in the workspace root. Each
+repo's own `everything.hcl` holds its rules and ignores, so a repo
+reads the same whether it's the workspace or a dependency of one. A
+`rule` declares a kind of target: its `cmd`, `outs`, `tools`,
+`toolchains`, `env` and `tags` are defaults a target can override, and
+`env` merges, the target's keys winning.
+
+A `toolchain` is an archive (`.tar.gz`, `.tar` or `.zip`) actions run
+tools from. `url` can use `${version}`, `${os}` and `${arch}` (Go's
+names: `darwin`, `linux`, `amd64`, `arm64`). `sha256` maps `os_arch` to
+the archive's sha256, and a platform without one can't build with it.
+`strip` is the directory in the archive its files are in, `path` the
+directories under that to put on `PATH` (`["bin"]` by default), `env`
+what its actions get, and `caches` variables naming a directory each,
+shared by its actions and outside their key. The archive is fetched once
+into the cache, checked and unpacked read-only.
+
+One named `go` needs only `version`: its `url` is go.dev's, `strip` is
+`go`, `caches` is `GOCACHE`, and its `env` turns off cgo, the network
+(`GOPROXY=off`), toolchain switching, `go.work`, the Go env file and
+VCS stamping (`GOFLAGS=-mod=readonly -buildvcs=false`). The modules in
+each `go_module`'s `go.sum` are downloaded before any action runs, with the network and the host's
+`GOPROXY`, into a module cache actions can only read; `go` checks them
+against `go.sum`.
 
 ### BUILD.hcl
 
@@ -109,13 +142,14 @@ Each block is a target: its kind, then its name. The built-in kinds are
 `go_binary` and `go_test`, which `everything gen` writes. A `rule`
 block can give the Go kinds defaults; every other kind comes from one.
 
-A target takes `srcs`, `deps`, `outs`, `tools`, `cmd`, `env` and
-`tags`. In `srcs`, a label is another target whose outs are inputs, a
-file another target in the package makes refers to that target, and
-anything else has to be a file in the package. `deps` are targets this
-one needs, `tools` are targets whose outs run during `cmd`.
+A target takes `srcs`, `deps`, `outs`, `tools`, `toolchains`, `cmd`,
+`env` and `tags`. In `srcs`, a label is another target whose outs are
+inputs, a file another target in the package makes refers to that
+target, and anything else has to be a file in the package. `deps` are
+targets this one needs, `tools` are targets whose outs run during
+`cmd`, `toolchains` names `toolchain` blocks whose tools it runs.
 
-The Go kinds have a `cmd` of their own, run with `go` from `PATH`:
+The Go kinds have a `cmd` of their own, run with the `go` toolchain:
 `go_library` runs `go build .`, `go_binary` runs `go build -trimpath
 -o "$OUT" .` with `outs` defaulting to its name, and `go_test` runs `go
 test .`. A target or a `rule` block can set another.
@@ -208,13 +242,29 @@ SRCS   its srcs' files, space-separated
 OUTS   its outs
 OUT    its out, when it has one
 TMPDIR a directory of its own
+HOME   another
+PATH   its toolchains' directories, then /usr/bin:/bin:/usr/sbin:/sbin
 ```
 
-plus its `env`, `PATH`, and `HOME`, `USER`, `LANG`, `GOCACHE`,
-`GOMODCACHE`, `GOPATH`, `GOPROXY` and the like from the environment.
+plus its `env` and its toolchains', and their caches. Nothing comes
+from the environment `everything` runs in.
+
+Actions are hermetic: each runs in an OS sandbox, `sandbox-exec` on
+macOS and user, mount, network and PID namespaces on Linux. It can't
+reach the network (but loopback) and can't write outside its own
+directory and its toolchains' caches. On Linux it sees only the system's
+`/usr`, `/bin`, `/lib` and `/etc`, its inputs and its toolchains; on
+macOS reads of `/Users`, `/Volumes`, `/opt`, `/usr/local`,
+`/Applications` and the temporary directories are refused too, so
+Homebrew's tools and the workspace's other files aren't there. A target
+tagged `requires-network` gets the network. Where there's no sandbox
+(Linux with unprivileged user namespaces turned off, say), `-sandbox=false`
+runs actions without it, and nothing they make is cached.
 
 An action's key is its REAPI action digest: the input files' contents,
-the command, its directory, `env` and `PATH`. A result with that key in
+the command, its directory, `env`, its toolchains' `env`, `PATH`, and
+its platform: the OS, the architecture and each toolchain's archive
+sha256. A result with that key in
 the cache is used instead of running it; the cache is
 `$EVERYTHING_CACHE`, else `everything` in the user cache directory,
 shared by every workspace. A failed action isn't cached. The roots'
@@ -254,8 +304,9 @@ everything rdeps   [-o label|kind|json] [-depth n] patterns
 everything path    from to
 everything graph   [-o dot|json] [patterns]
 everything gen     [-check] [dirs]
-everything build   [-j n] [-k] patterns
-everything test    [-j n] [-k] patterns
+everything fetch   patterns
+everything build   [-j n] [-k] [-sandbox=false] patterns
+everything test    [-j n] [-k] [-sandbox=false] patterns
 everything clean   [-cache]
 ```
 
@@ -265,6 +316,8 @@ prints a shortest dependency chain. `graph` prints the targets and
 everything they depend on, as Graphviz (`| dot -Tsvg`) or JSON with
 each edge's kind (`dep`, `src` or `tool`). `targets -o json` prints
 targets with their files, refs, command and the line that defines them.
+`fetch` gets what the targets' actions need from the network, as
+`build` would first, and prints each toolchain's directory.
 
 Every command loads the whole workspace first, and stops on any error:
 an unknown kind, a missing file, a dangling label or a cycle, each

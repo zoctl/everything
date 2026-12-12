@@ -47,10 +47,15 @@ var builtinKinds = map[string]bool{
 // target nor a rule block sets. A go_binary's outs default to its name.
 // Each runs in its package's directory with the go command from PATH.
 var goDefaults = map[string]*Rule{
-	KindGoLibrary: {Kind: KindGoLibrary, Cmd: "go build .", set: map[string]bool{"cmd": true}},
-	KindGoBinary:  {Kind: KindGoBinary, Cmd: `go build -trimpath -o "$OUT" .`, set: map[string]bool{"cmd": true}},
-	KindGoTest:    {Kind: KindGoTest, Test: true, Cmd: "go test .", set: map[string]bool{"cmd": true}},
+	KindGoLibrary: {Kind: KindGoLibrary, Cmd: "go build .", Toolchains: goToolchain, set: goSet},
+	KindGoBinary:  {Kind: KindGoBinary, Cmd: `go build -trimpath -o "$OUT" .`, Toolchains: goToolchain, set: goSet},
+	KindGoTest:    {Kind: KindGoTest, Test: true, Cmd: "go test .", Toolchains: goToolchain, set: goSet},
 }
+
+var (
+	goToolchain = []string{"go"}
+	goSet       = map[string]bool{"cmd": true, "toolchains": true}
+)
 
 // fixedKinds can't be redeclared with a rule block.
 var fixedKinds = map[string]bool{KindGenrule: true, KindTest: true, KindGroup: true}
@@ -58,9 +63,10 @@ var fixedKinds = map[string]bool{KindGenrule: true, KindTest: true, KindGroup: t
 // A Workspace is everything.hcl's directory, the repos it names and
 // their targets.
 type Workspace struct {
-	Root    string
-	Repos   []*Repo   // Repos[0] is the main repo, named ""
-	Targets []*Target // sorted by label
+	Root       string
+	Repos      []*Repo   // Repos[0] is the main repo, named ""
+	Targets    []*Target // sorted by label
+	Toolchains map[string]*Toolchain
 
 	parser *hclparse.Parser
 }
@@ -79,14 +85,15 @@ type Repo struct {
 // A Rule is a kind of target declared in a repo's everything.hcl. Its
 // attributes are defaults for the targets of that kind.
 type Rule struct {
-	Kind  string
-	Test  bool
-	Cmd   string
-	Outs  []string
-	Tools []label.Label
-	Env   map[string]string
-	Tags  []string
-	Range hcl.Range
+	Kind       string
+	Test       bool
+	Cmd        string
+	Outs       []string
+	Tools      []label.Label
+	Toolchains []string
+	Env        map[string]string
+	Tags       []string
+	Range      hcl.Range
 
 	set map[string]bool
 }
@@ -143,7 +150,7 @@ func Load(root string) (*Workspace, hcl.Diagnostics) {
 // LoadConfig reads the workspace's everything.hcl files and finds its
 // repos, but none of their BUILD.hcl.
 func LoadConfig(root string) (*Workspace, hcl.Diagnostics) {
-	w := &Workspace{parser: hclparse.NewParser()}
+	w := &Workspace{parser: hclparse.NewParser(), Toolchains: map[string]*Toolchain{}}
 	abs, err := realDir(root)
 	if err != nil {
 		return w, hcl.Diagnostics{errorf("No workspace", "%v", err)}
@@ -231,9 +238,28 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			r.Ignore = append(r.Ignore, d)
 		}
 	}
+	// Toolchains first, so rules can name them wherever they are.
+	for _, b := range body.Blocks {
+		if b.Type != "toolchain" || !root {
+			continue
+		}
+		tc, ds := readToolchain(b)
+		diags = append(diags, ds...)
+		if tc == nil {
+			continue
+		}
+		if prev := w.Toolchains[tc.Name]; prev != nil {
+			diags = append(diags, errorAt(b.LabelRanges[0], "Duplicate toolchain", "toolchain %q is already declared at %s.", tc.Name, where(prev.Range)))
+			continue
+		}
+		w.Toolchains[tc.Name] = tc
+	}
 	var decls []repoDecl
 	for _, b := range body.Blocks {
 		switch b.Type {
+		case "toolchain":
+			// Read above in the workspace root; a repo's own are for its
+			// use as a workspace.
 		case "repo":
 			if !root {
 				continue
@@ -244,7 +270,7 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 				decls = append(decls, d)
 			}
 		case "rule":
-			rule, ds := readRule(b, ctx, r)
+			rule, ds := w.readRule(b, ctx, r)
 			diags = append(diags, ds...)
 			if rule == nil {
 				continue
@@ -255,7 +281,7 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			}
 			r.Rules[rule.Kind] = rule
 		default:
-			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo and rule blocks, not %s.", ConfigFile, b.Type))
+			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo, rule and toolchain blocks, not %s.", ConfigFile, b.Type))
 		}
 	}
 	return decls, diags
@@ -288,7 +314,7 @@ func readRepoBlock(b *hclsyntax.Block, ctx *hcl.EvalContext) (repoDecl, hcl.Diag
 	return d, diags
 }
 
-func readRule(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) (*Rule, hcl.Diagnostics) {
+func (w *Workspace) readRule(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) (*Rule, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
 	if len(b.Labels) != 1 {
 		return nil, append(diags, errorAt(b.DefRange(), "Invalid rule block", "A rule block has one label, the kind it declares: rule \"go_binary\" { ... }."))
@@ -332,6 +358,10 @@ func readRule(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) (*Rule, hcl.Dia
 				}
 				rule.Tools = append(rule.Tools, l)
 			}
+		case "toolchains":
+			var ranges []hcl.Range
+			rule.Toolchains, ranges, ds = evalStrings(a, ctx)
+			ds = append(ds, w.checkToolchains(rule.Toolchains, ranges, "toolchains")...)
 		case "env":
 			rule.Env, ds = evalEnv(a, ctx)
 		case "tags":
