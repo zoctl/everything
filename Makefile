@@ -1,10 +1,11 @@
 .DEFAULT_GOAL := help
-.PHONY: help build install test vet cross examples check clean
+.PHONY: help build install test vet cross dist examples check clean
 
 BINDIR ?= $(HOME)/.local/bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 PLATFORMS := darwin/arm64 darwin/amd64 linux/arm64 linux/amd64
+SHA256 = $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo shasum -a 256)
 
 help:
 	@printf '%s\n' \
@@ -13,9 +14,10 @@ help:
 		'  test      run tests with the race detector' \
 		'  vet       run go vet' \
 		'  cross     compile for each of PLATFORMS, without cgo' \
+		'  dist      build everything for each of PLATFORMS into dist/, with checksums.txt' \
 		'  examples  load examples/ and print its targets' \
 		'  check     gofmt, vet, test, cross and examples' \
-		'  clean     remove bin/ and build/'
+		'  clean     remove bin/, build/ and dist/'
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o bin/everything ./cmd/everything
@@ -36,6 +38,15 @@ cross:
 		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 go build ./... || exit 1; \
 	done
 
+# What a GitHub release carries (.github/workflows/release.yml).
+dist:
+	@rm -rf dist && mkdir -p dist
+	@for p in $(PLATFORMS); do \
+		os=$${p%/*}; arch=$${p#*/}; echo "dist/everything-$$os-$$arch"; \
+		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o dist/everything-$$os-$$arch ./cmd/everything || exit 1; \
+	done
+	cd dist && $(SHA256) everything-* > checksums.txt
+
 examples: build
 	bin/everything -w examples/monorepo targets -o kind
 	bin/everything -w examples/monorepo path //app:server @shared//proto:api
@@ -45,4 +56,4 @@ check:
 	$(MAKE) --no-print-directory vet test cross examples
 
 clean:
-	rm -rf bin build
+	rm -rf bin build dist

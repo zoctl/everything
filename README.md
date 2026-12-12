@@ -14,8 +14,20 @@ doesn't build anything yet.
 
 ## Install
 
+From a release (linux and darwin, amd64 and arm64), checked against its
+`checksums.txt`, into `~/.local/bin` or `EVERYTHING_INSTALL_DIR`:
+
 ```
-make install    # ~/.local/bin/everything
+gh api repos/zoctl/everything/contents/install.sh -H 'Accept: application/vnd.github.raw' > install.sh
+sh install.sh                          # the latest
+EVERYTHING_VERSION=v0.1.0 sh install.sh
+```
+
+The repository is private for now, so the script downloads with `gh`
+signed in to an account that can read it. From a checkout:
+
+```
+make install    # ~/.local/bin/everything, or BINDIR=...
 ```
 
 ## A workspace
@@ -149,6 +161,10 @@ it's the nearest `everything.hcl` at or above the working directory.
 
 ```
 make check    # gofmt, vet, race tests, cross builds, the example
+make dist     # dist/everything-<os>-<arch> and checksums.txt
 ```
+
+A `v*` tag pushed to GitHub runs `make check`, then publishes `make
+dist` as a release.
 
 Go, with `github.com/hashicorp/hcl/v2` for the build files.
