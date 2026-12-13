@@ -34,6 +34,10 @@ const (
 // Network, network namespaces, as the same user. Its root is a tmpfs
 // with the system's directories read-only, s.Readable read-only,
 // s.Writable read-write, a fresh /tmp, /dev and /proc.
+// Env is what a command here needs in its environment besides its own:
+// nothing, as the system's compilers find their own headers.
+func Env() []string { return nil }
+
 func command(ctx context.Context, s Spec) (*exec.Cmd, error) {
 	b, err := json.Marshal(s)
 	if err != nil {

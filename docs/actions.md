@@ -48,7 +48,10 @@ tools in `/Library/Developer/CommandLineTools`), its inputs and its
 toolchains: not `/Users`, `/Applications`, `/opt`, other volumes, the
 rest of `/Library` or anything else on the disk, so Homebrew's tools,
 Xcode and the workspace's other files aren't there. It can still stat
-them: only reading a file or listing a directory is refused.
+them: only reading a file or listing a directory is refused. With the
+command line tools installed, `DEVELOPER_DIR` points at them, so the
+system's compilers and `xcrun` use their SDK whatever `xcode-select`
+says.
 `sandbox-exec` can't give an action a `/tmp` of its own, so there
 actions share the host's, which tests use for socket paths short
 enough for macOS, but not the sockets launchd and tmux keep in it

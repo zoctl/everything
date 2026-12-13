@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 )
@@ -13,9 +14,24 @@ import (
 // volumes and the per-user temporary directories aren't in it.
 var system = []string{
 	"/usr", "/bin", "/sbin", "/System", "/dev",
-	"/Library/Apple", "/Library/Developer/CommandLineTools",
+	"/Library/Apple", commandLineTools,
 	"/private/etc", "/private/var/select",
 	"/private/var/db/timezone", "/private/var/db/xcode_select_link",
+}
+
+// commandLineTools is Apple's compilers and its SDK outside Xcode, the
+// only ones in system.
+const commandLineTools = "/Library/Developer/CommandLineTools"
+
+// Env is what a command here needs in its environment to find the
+// SDK: xcrun, and what asks it, looks where xcode-select points, which
+// is Xcode on a machine with both, out of a sandbox's reach. Nothing
+// without the command line tools.
+func Env() []string {
+	if fi, err := os.Stat(commandLineTools + "/SDKs"); err != nil || !fi.IsDir() {
+		return nil
+	}
+	return []string{"DEVELOPER_DIR=" + commandLineTools}
 }
 
 // hidden are the parts of system that aren't the system's.

@@ -122,8 +122,10 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 	}
 
 	spec := sandbox.Spec{Args: append([]string(nil), cmd.Arguments...), Dir: wd, Writable: []string{box}, Network: j.Network}
-	// Besides the key's environment: where the toolchains are, their
-	// caches, and a home and temporary directory of its own.
+	// Besides the key's environment: where this system's SDK is, where
+	// the toolchains are, their caches, and a home and temporary
+	// directory of its own. What comes later wins.
+	spec.Env = sandbox.Env()
 	var dirs []string
 	for _, tc := range j.Toolchains {
 		j.Tools.Use(tc)

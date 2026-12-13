@@ -52,7 +52,7 @@ C compiler in one archive:
 
 ```hcl
 toolchain "cc" {
-  version = "0.15.2"
+  version = "0.17.1"
   url     = "https://ziglang.org/download/${version}/zig-${replace(replace(arch, "amd64", "x86_64"), "arm64", "aarch64")}-${replace(os, "darwin", "macos")}-${version}.tar.xz"
   strip   = "zig-${replace(replace(arch, "amd64", "x86_64"), "arm64", "aarch64")}-${replace(os, "darwin", "macos")}-${version}"
   path    = ["."]
@@ -62,10 +62,16 @@ toolchain "cc" {
 ```
 
 On Linux that builds and tests cgo packages with nothing from the
-host. On macOS it compiles them, but linking a binary or a test needs
-libraries from Apple's SDK (`-lresolv` for a start), which no archive
-can carry and the sandbox keeps out of reach with Xcode: there, cgo
-packages build as libraries only.
+host. On macOS, linking a binary or a test needs libraries from Apple's
+SDK (`-lresolv` for a start), which no archive can carry. Actions there
+get the one in Apple's command line tools (`xcode-select --install`),
+which is part of the system a sandbox can read: every action runs with
+`DEVELOPER_DIR=/Library/Developer/CommandLineTools` when they're
+installed, so `xcrun` and what asks it find that SDK and not Xcode's,
+which is out of reach. Without them cgo packages build as libraries
+only. The SDK is the host's, so a link there is as hermetic as the
+system is. Zig before 0.16 can't read the libraries of the macOS 26
+SDK and later.
 
 A module outside the workspace that uses cgo needs `cc` on the targets
 that import it: inference reads only the workspace's own files, so a

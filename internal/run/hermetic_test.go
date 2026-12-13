@@ -116,6 +116,11 @@ genrule "tool" {
 				t.Errorf("%s=%s, outside the sandbox", k, v)
 			}
 		case "OUT", "OUTS", "SRCS", "PWD", "SHLVL", "_", "OLDPWD":
+		case "DEVELOPER_DIR":
+			// macOS: where the system's own SDK is, not Xcode's.
+			if v != "/Library/Developer/CommandLineTools" {
+				t.Errorf("%s=%s, not the command line tools", k, v)
+			}
 		default:
 			t.Errorf("unexpected variable %s", line)
 		}

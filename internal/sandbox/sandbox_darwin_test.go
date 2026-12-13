@@ -1,11 +1,58 @@
 package sandbox
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+// xcrun finds the command line tools' SDK, whatever xcode-select says:
+// Xcode's is out of reach, and a C toolchain asks for one to link.
+func TestFindsTheSDK(t *testing.T) {
+	env := Env()
+	if env == nil {
+		t.Skip("the command line tools aren't installed")
+	}
+	scratch := t.TempDir()
+	if err := Check(scratch); err != nil {
+		if os.Getenv("EVERYTHING_REQUIRE_SANDBOX") != "" {
+			t.Fatalf("no sandbox: %v", err)
+		}
+		t.Skipf("no sandbox: %v", err)
+	}
+	c, err := Command(context.Background(), Spec{
+		Args:     []string{"/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"},
+		Dir:      scratch,
+		Env:      append(env, "HOME="+scratch, "TMPDIR="+scratch),
+		Writable: []string{scratch},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Its complaints about a cache it can't write go to stderr.
+	out, err := c.Output()
+	if err != nil {
+		t.Fatalf("xcrun: %v: %s", err, out)
+	}
+	sdk := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(sdk, commandLineTools+"/SDKs/") {
+		t.Fatalf("the SDK is %q, not one of %s", sdk, commandLineTools)
+	}
+	c, err = Command(context.Background(), Spec{
+		Args:     []string{"/bin/ls", sdk + "/usr/lib"},
+		Dir:      scratch,
+		Writable: []string{scratch},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), "libresolv") {
+		t.Fatalf("listing the SDK's libraries: %v: %s", err, out)
+	}
+}
 
 // /tmp is shared on macOS: tests write there for short socket paths.
 func TestSharedTmp(t *testing.T) {
