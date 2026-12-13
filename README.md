@@ -54,8 +54,9 @@ release, with its sums in `everything.hcl.lock`.
 `examples/` has this one. A directory with a `BUILD.hcl` or Go targets
 (see [Inferred targets](#inferred-targets)) is a package and owns the
 files under it down to the next package. Directories starting with a
-dot, the ones in `ignore`, and any with an `everything.hcl` of their own
-are skipped.
+dot, the ones in `ignore`, any with an `everything.hcl` of their own,
+and caches (a [`CACHEDIR.TAG`](https://bford.info/cachedir/), as
+everything's cache and cargo's `target` have) are skipped.
 
 ### everything.hcl
 
@@ -358,7 +359,9 @@ anything failed. `everything clean` removes `.everything`, and `clean
 The cache holds blobs (`cas/`), action results (`ac/`), unpacked
 toolchains (`toolchains/`) and their caches (`caches/`, `GOCACHE` for
 go), the Go module cache (`gomod/`) and each workspace's scan of its Go
-files (`scan/`). Using any of them marks it used (an action marks its
+files (`scan/`), and a `CACHEDIR.TAG`, so backup tools that know it
+leave it out, and so does the loader when the cache is in a workspace.
+Using any of them marks it used (an action marks its
 toolchains, their caches and the module cache), and `build`, `test`,
 `fetch` and `lock` trim the cache at most once an hour: first what
 hasn't been used in its age limit, then the least recently used until

@@ -15,6 +15,7 @@ package gc
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -276,6 +277,42 @@ func RemoveAll(path string) error {
 		return nil
 	})
 	return os.RemoveAll(path)
+}
+
+// TagFile marks a cache directory (bford.info/cachedir). The cache has
+// one, so backup tools can leave it out, and so the loader does when the
+// cache is inside a workspace; cargo's target directories have one too.
+const TagFile = "CACHEDIR.TAG"
+
+const tagSignature = "Signature: 8a477f597d28d172789f06886806bc55"
+
+// Tag makes the cache directory dir, if need be, and its TagFile.
+func Tag(dir string) error {
+	p := filepath.Join(dir, TagFile)
+	if Tagged(dir) {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(tagSignature+`
+# This file is a cache directory tag created by everything.
+# For information about cache directory tags, see:
+#	https://bford.info/cachedir/
+`), 0o644)
+}
+
+// Tagged reports whether dir is a cache directory: whether it has a
+// TagFile that starts with the signature.
+func Tagged(dir string) bool {
+	f, err := os.Open(filepath.Join(dir, TagFile))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	b := make([]byte, len(tagSignature))
+	_, err = io.ReadFull(f, b)
+	return err == nil && string(b) == tagSignature
 }
 
 // ParseSize reads a size like 10G, 500MB, 1.5GiB or 1048576 (bytes), in

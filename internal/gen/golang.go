@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/glob"
 	"github.com/zoctl/everything/internal/label"
 )
@@ -284,7 +285,7 @@ func hasFiles(dir string) bool {
 			return filepath.SkipDir
 		}
 		if d.IsDir() {
-			if p != dir && (strings.HasPrefix(d.Name(), ".") || exists(filepath.Join(p, build.ConfigFile)) || exists(filepath.Join(p, build.BuildFile))) {
+			if p != dir && (strings.HasPrefix(d.Name(), ".") || exists(filepath.Join(p, build.ConfigFile)) || exists(filepath.Join(p, build.BuildFile)) || gc.Tagged(p)) {
 				return filepath.SkipDir
 			}
 			return nil

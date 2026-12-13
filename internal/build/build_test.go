@@ -132,6 +132,11 @@ test "server_test" {
 		"lib/inner/BUILD.hcl":       `group "inner" {}`,
 		"lib/inner/hidden.go":       "",
 		"node_modules/BUILD.hcl":    `this isn't even hcl {{{`,
+		"cache/CACHEDIR.TAG":        "Signature: 8a477f597d28d172789f06886806bc55\n",
+		"cache/BUILD.hcl":           `this isn't even hcl {{{`,
+		"lib/cache/CACHEDIR.TAG":    "Signature: 8a477f597d28d172789f06886806bc55",
+		"lib/cache/blob.go":         "",
+		"lib/notcache/CACHEDIR.TAG": "no signature",
 		"vendor/gomatter/everything.hcl": `
 repo "ignored" { path = "nowhere" }
 rule "device_kind" {}
@@ -181,8 +186,8 @@ rule "device_kind" {}
 	}
 
 	lib := target(t, w, "//lib:lib")
-	if want := []string{"lib/lib.go", "lib/sub/sub.go"}; !reflect.DeepEqual(lib.Srcs, want) {
-		t.Errorf("lib srcs = %q, want %q (no BUILD.hcl, nothing from //lib/inner)", lib.Srcs, want)
+	if want := []string{"lib/lib.go", "lib/notcache/CACHEDIR.TAG", "lib/sub/sub.go"}; !reflect.DeepEqual(lib.Srcs, want) {
+		t.Errorf("lib srcs = %q, want %q (no BUILD.hcl, nothing from //lib/inner or the cache)", lib.Srcs, want)
 	}
 
 	if r := w.Repo("gomatter"); r == nil || r.Rules["device_kind"] == nil {

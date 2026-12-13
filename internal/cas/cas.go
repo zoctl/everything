@@ -23,6 +23,9 @@ type Store struct {
 
 // Open opens the cache in dir, making it if needed.
 func Open(dir string) (*Store, error) {
+	if err := gc.Tag(dir); err != nil {
+		return nil, err
+	}
 	for _, sub := range []string{"cas", "ac", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			return nil, err

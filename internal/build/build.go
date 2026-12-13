@@ -15,6 +15,7 @@ import (
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 
+	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/glob"
 	"github.com/zoctl/everything/internal/label"
 )
@@ -73,8 +74,8 @@ type tree struct {
 }
 
 // skip reports whether rel, a directory's slash path from the repo root,
-// belongs to something else: an ignored directory, another repo, or
-// another repo's root that isn't declared.
+// belongs to something else: an ignored directory, another repo,
+// another repo's root that isn't declared, or a cache (gc.Tagged).
 func (t *tree) skip(rel string) bool {
 	if t.ignore[rel] {
 		return true
@@ -85,8 +86,10 @@ func (t *tree) skip(rel string) bool {
 			return true
 		}
 	}
-	_, err := os.Stat(filepath.Join(abs, ConfigFile))
-	return err == nil
+	if _, err := os.Stat(filepath.Join(abs, ConfigFile)); err == nil {
+		return true
+	}
+	return gc.Tagged(abs)
 }
 
 func (w *Workspace) newTree(r *Repo) *tree {
@@ -104,8 +107,8 @@ func (w *Workspace) newTree(r *Repo) *tree {
 
 // Dirs returns r's directories as slash paths from its root ("" for the
 // root), parents first: the ones that can be packages. It leaves out
-// directories starting with a dot, the ones in ignore, other repos and
-// any with an everything.hcl of their own.
+// directories starting with a dot, the ones in ignore, other repos, any
+// with an everything.hcl of their own, and caches.
 func (w *Workspace) Dirs(r *Repo) ([]string, error) {
 	if d, ok := w.dirs[r]; ok {
 		return d, nil

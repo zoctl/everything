@@ -13,6 +13,7 @@ import (
 
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/fetch"
+	"github.com/zoctl/everything/internal/gc"
 	exec "github.com/zoctl/everything/internal/run"
 )
 
@@ -131,6 +132,9 @@ modules are fetched first, as everything fetch does.`
 var goReleases = ""
 
 func (a *app) fetcher(dir string) *fetch.Fetcher {
+	if err := gc.Tag(dir); err != nil {
+		fmt.Fprintln(a.stderr, "everything: warning:", err)
+	}
 	return &fetch.Fetcher{Dir: dir, GoReleases: goReleases, Log: func(format string, args ...any) {
 		fmt.Fprintf(a.stderr, format+"\n", args...)
 	}}
