@@ -1,22 +1,20 @@
 // Package run builds and tests targets. Each target with a cmd is one
 // action: sh -c cmd in its package's directory of an input root holding
 // only what it declares, cached by its REAPI action digest in a local
-// store. Actions run in parallel as the graph allows, each in an OS
-// sandbox without the network, with the system's /usr/bin and /bin and
-// the toolchains it names, and none of the host's environment.
+// store, and in a remote one when there is one. Actions run in parallel
+// as the graph allows, each in an OS sandbox without the network, with
+// the system's /usr/bin and /bin and the toolchains it names, and none
+// of the host's environment: here, or on a remote server's workers.
 package run
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
-	"strings"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +43,15 @@ type Options struct {
 	// environment, but nothing stops them reaching for more, so what
 	// they make isn't cached.
 	NoSandbox bool
+	// Remote is a Remote Execution API server whose cache results are
+	// looked up in and, unless NoUpload, added to. With Execute it also
+	// runs the actions, all but those tagged local.
+	Remote   Remote
+	Execute  bool
+	NoUpload bool
+	// Warn hears what went wrong with the remote cache, which never
+	// fails a build.
+	Warn func(format string, args ...any)
 	// Report is told about each action as it ends, one call at a time.
 	Report func(Event)
 }
@@ -67,6 +74,24 @@ type Event struct {
 	Duration time.Duration
 	Output   []byte // stdout and stderr, when it failed
 	Err      error  // why it failed
+	Remote   bool   // the remote server ran it, or had its result
+}
+
+// A Remote is a Remote Execution API server.
+type Remote interface {
+	// ActionResult returns what the server's cache has for an action,
+	// nil when it has nothing.
+	ActionResult(ctx context.Context, action reapi.Digest) (*reapi.ActionResult, error)
+	PutActionResult(ctx context.Context, action reapi.Digest, res *reapi.ActionResult) error
+	// Upload sends the blobs among ds the server lacks, from the store.
+	Upload(ctx context.Context, s *cas.Store, ds []reapi.Digest) error
+	// UploadFile sends a file whose digest is d when the server lacks it.
+	UploadFile(ctx context.Context, name string, d reapi.Digest) error
+	// Download fetches the blobs among ds the store lacks.
+	Download(ctx context.Context, s *cas.Store, ds []reapi.Digest) error
+	// Execute runs an action whose inputs are uploaded and returns its
+	// result, and what the server has to say about it.
+	Execute(ctx context.Context, action reapi.Digest) (*reapi.ActionResult, string, error)
 }
 
 // SystemPath is PATH in every action's key. The toolchains' directories
@@ -76,6 +101,19 @@ const SystemPath = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 // NetworkTag on a target lets its action use the network.
 const NetworkTag = "requires-network"
+
+// LocalTag on a target keeps its action on this machine when the rest
+// run on a remote server's workers.
+const LocalTag = "local"
+
+// The platform properties everything sets itself: each toolchain's key,
+// their order on PATH, and whether the action gets the network. A
+// worker reads them back.
+const (
+	ToolchainProperty  = "toolchain:"
+	ToolchainsProperty = "toolchains"
+	NetworkProperty    = "network"
+)
 
 // Run runs the actions the roots need: every target with a cmd among
 // them and what they depend on, except tests, which run only when
@@ -95,7 +133,7 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 			continue
 		case t.Cmd == "" && test:
 			return nil, fmt.Errorf("%s is a test with no cmd", l)
-		case t.Cmd == "" && len(t.Outs) == 0:
+		case t.Cmd == "" && !t.Makes():
 			continue
 		}
 		if _, err := p.node(t); err != nil {
@@ -107,7 +145,13 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 	if err := os.MkdirAll(sandboxes, 0o755); err != nil {
 		return nil, err
 	}
-	if !opts.NoSandbox && len(p.order) > 0 {
+	remoteOnly := opts.Remote != nil && opts.Execute
+	for _, n := range p.order {
+		if hasTag(n.t, LocalTag) || n.t.Cmd == "" {
+			remoteOnly = false
+		}
+	}
+	if !opts.NoSandbox && len(p.order) > 0 && !remoteOnly {
 		if err := sandbox.Check(sandboxes); err != nil {
 			return nil, fmt.Errorf("can't sandbox actions here (%v); -sandbox=false runs them without it, and without caching what they make", err)
 		}
@@ -116,14 +160,30 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 	if f == nil {
 		f = &fetch.Fetcher{Dir: opts.Store.Dir()}
 	}
+	f.KeysOnly = remoteOnly
 	tools, err := f.All(ctx, w, g, roots)
 	if err != nil {
 		return nil, err
 	}
-	r := &runner{store: opts.Store, sandboxes: sandboxes, sources: map[string]file{}, tools: tools, noSandbox: opts.NoSandbox}
+	r := &runner{
+		store:    opts.Store,
+		local:    &Local{Store: opts.Store, Sandboxes: sandboxes, NoSandbox: opts.NoSandbox},
+		sources:  map[string]File{},
+		tools:    tools,
+		fetcher:  f,
+		remote:   opts.Remote,
+		execute:  opts.Remote != nil && opts.Execute,
+		upload:   opts.Remote != nil && !opts.NoUpload && !opts.NoSandbox,
+		warn:     opts.Warn,
+		archives: map[string]archive{},
+	}
 	jobs := opts.Jobs
 	if jobs <= 0 {
 		jobs = runtime.NumCPU()
+		if r.execute {
+			// The workers set the pace, not this machine.
+			jobs *= 4
+		}
 	}
 	sem := make(chan struct{}, jobs)
 	var stop atomic.Bool
@@ -155,7 +215,7 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 				report(skip)
 				return
 			}
-			ev := r.execute(ctx, n)
+			ev := r.run(ctx, n)
 			n.ok = ev.Status == Ran || ev.Status == Cached
 			if !n.ok && !n.t.Test && !opts.KeepGoing {
 				stop.Store(true)
@@ -177,7 +237,16 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 		for _, o := range n.outs {
 			rp := path.Join(n.dir, o)
 			dst := filepath.Join(opts.Out, filepath.FromSlash(rp))
-			if err := r.place(n.result[rp], dst); err != nil {
+			of := n.result[rp]
+			if err := r.place(File{Digest: of.Digest, Executable: of.Executable}, dst); err != nil {
+				return outs, err
+			}
+			outs = append(outs, dst)
+		}
+		for _, o := range n.outDirs {
+			rp := path.Join(n.dir, o)
+			dst := filepath.Join(opts.Out, filepath.FromSlash(rp))
+			if err := r.placeDir(n.dirs[rp], dst); err != nil {
 				return outs, err
 			}
 			outs = append(outs, dst)
@@ -186,19 +255,31 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 	return outs, nil
 }
 
-// runner runs actions in sandboxes on this machine.
+// runner runs actions: on this machine, or on a remote server.
 type runner struct {
-	store     *cas.Store
-	sandboxes string
-	tools     *fetch.Tools
-	noSandbox bool
+	store   *cas.Store
+	local   *Local
+	tools   *fetch.Tools
+	fetcher *fetch.Fetcher
+	remote  Remote
+	execute bool // run actions on the remote server
+	upload  bool // add what runs here to the remote cache
+	warn    func(format string, args ...any)
 
-	mu      sync.Mutex
-	sources map[string]file // by absolute path, path unset
+	mu       sync.Mutex
+	sources  map[string]File // by absolute path, Path unset
+	archives map[string]archive
+	warned   bool
+}
+
+// An archive is a toolchain's, as a remote worker is sent it.
+type archive struct {
+	name string
+	d    reapi.Digest
 }
 
 // source stores a source file and returns its content.
-func (r *runner) source(abs string) (file, error) {
+func (r *runner) source(abs string) (File, error) {
 	r.mu.Lock()
 	f, ok := r.sources[abs]
 	r.mu.Unlock()
@@ -207,54 +288,93 @@ func (r *runner) source(abs string) (file, error) {
 	}
 	fi, err := os.Stat(abs)
 	if err != nil {
-		return file{}, err
+		return File{}, err
 	}
 	if !fi.Mode().IsRegular() {
-		return file{}, fmt.Errorf("%s isn't a regular file", abs)
+		return File{}, fmt.Errorf("%s isn't a regular file", abs)
 	}
 	d, err := r.store.PutFile(abs)
 	if err != nil {
-		return file{}, err
+		return File{}, err
 	}
-	f = file{digest: d, executable: fi.Mode()&0o111 != 0}
+	f = File{Digest: d, Executable: fi.Mode()&0o111 != 0}
 	r.mu.Lock()
 	r.sources[abs] = f
 	r.mu.Unlock()
 	return f, nil
 }
 
-// execute runs n, or finds its result in the cache.
-func (r *runner) execute(ctx context.Context, n *node) Event {
+// remoteWarn says once that the remote cache isn't working.
+func (r *runner) remoteWarn(what string, err error) {
+	r.mu.Lock()
+	first := !r.warned
+	r.warned = true
+	r.mu.Unlock()
+	if first && r.warn != nil {
+		r.warn("remote cache: %s: %v; carrying on without it where it fails", what, err)
+	}
+}
+
+// run runs n, or finds its result in a cache.
+func (r *runner) run(ctx context.Context, n *node) Event {
 	ev := Event{Label: n.t.Label, Test: n.t.Test, Status: Failed}
-	files := make([]file, 0, len(n.in))
+	files := make([]File, 0, len(n.in))
 	for _, in := range n.in {
-		var f file
-		if in.from != nil {
+		switch {
+		case in.dir:
+			for _, f := range in.from.dirs[in.path] {
+				f.Path = in.path + "/" + f.Path
+				files = append(files, f)
+			}
+		case in.from != nil:
 			of := in.from.result[in.path]
-			f = file{digest: of.Digest, executable: of.Executable}
-		} else {
-			var err error
-			if f, err = r.source(in.src); err != nil {
+			files = append(files, File{Path: in.path, Digest: of.Digest, Executable: of.Executable})
+		default:
+			f, err := r.source(in.src)
+			if err != nil {
 				ev.Err = err
 				return ev
 			}
+			f.Path = in.path
+			files = append(files, f)
 		}
-		f.path = in.path
-		files = append(files, f)
 	}
-	cmd := n.command(r.tools)
-	key, err := r.key(cmd, files, n.dir)
+	cmd, err := n.command(r.tools)
+	if err != nil {
+		ev.Err = err
+		return ev
+	}
+	key, blobs, err := r.key(cmd, files, n.dir)
 	if err != nil {
 		ev.Err = err
 		return ev
 	}
 	if res, err := r.store.Action(key); err == nil && res != nil && r.complete(res) {
-		n.setResult(res)
-		ev.Status = Cached
-		return ev
+		if err := n.setResult(r.store, res); err == nil {
+			ev.Status = Cached
+			return ev
+		}
+	}
+	if r.remote != nil {
+		res, err := r.remote.ActionResult(ctx, key)
+		if err != nil && ctx.Err() == nil {
+			r.remoteWarn("looking up a result", err)
+		}
+		if err == nil && res != nil && res.ExitCode == 0 && r.fetch(ctx, n, key, res) == nil {
+			ev.Status, ev.Remote = Cached, true
+			return ev
+		}
 	}
 	start := time.Now()
-	res, out, err := r.local(ctx, n, cmd, files)
+	var res *reapi.ActionResult
+	var out []byte
+	remote := r.execute && !hasTag(n.t, LocalTag)
+	if remote {
+		ev.Remote = true
+		res, out, err = r.remoteRun(ctx, n, key, blobs, files)
+	} else {
+		res, out, err = r.localRun(ctx, n, cmd, files)
+	}
 	ev.Duration = time.Since(start)
 	ev.Output = out
 	switch {
@@ -263,30 +383,196 @@ func (r *runner) execute(ctx context.Context, n *node) Event {
 	case res.ExitCode != 0:
 		ev.Err = fmt.Errorf("exit status %d", res.ExitCode)
 	default:
-		if !r.noSandbox {
+		if err := n.check(res); err != nil {
+			ev.Err = err
+			return ev
+		}
+		if !r.local.NoSandbox || remote {
 			if err := r.store.PutAction(key, res); err != nil {
 				ev.Err = err
 				return ev
 			}
 		}
-		n.setResult(res)
+		if err := n.setResult(r.store, res); err != nil {
+			ev.Err = err
+			return ev
+		}
+		if r.upload && !remote {
+			if err := r.share(ctx, key, res); err != nil && ctx.Err() == nil {
+				r.remoteWarn("adding a result", err)
+			}
+		}
 		ev.Status, ev.Output = Ran, nil
 	}
 	return ev
 }
 
-// key stores the action's input root, command and action, and returns
-// the action's digest.
-func (r *runner) key(cmd *reapi.Command, files []file, dir string) (reapi.Digest, error) {
-	root, err := buildTree(r.store, files, []string{dir})
+// localRun runs n's command here.
+func (r *runner) localRun(ctx context.Context, n *node, cmd *reapi.Command, files []File) (*reapi.ActionResult, []byte, error) {
+	if host := build.Platform(); n.platform != host {
+		return nil, nil, fmt.Errorf("its platform is %s and this machine is %s: a remote server with such a worker can run it", n.platform, host)
+	}
+	j := Job{Cmd: cmd, Files: files, Tools: r.tools, Network: hasTag(n.t, NetworkTag)}
+	for _, name := range n.t.Toolchains {
+		tc := r.tools.Toolchains[name]
+		if tc == nil || tc.Dir == "" {
+			return nil, nil, fmt.Errorf("toolchain %q isn't unpacked here", name)
+		}
+		j.Toolchains = append(j.Toolchains, tc)
+	}
+	return r.local.Run(ctx, j)
+}
+
+// remoteRun uploads what n's action needs and runs it on the server,
+// then fetches what it made.
+func (r *runner) remoteRun(ctx context.Context, n *node, key reapi.Digest, blobs []reapi.Digest, files []File) (*reapi.ActionResult, []byte, error) {
+	for _, f := range files {
+		blobs = append(blobs, f.Digest)
+	}
+	if err := r.remote.Upload(ctx, r.store, blobs); err != nil {
+		return nil, nil, fmt.Errorf("uploading its inputs: %w", err)
+	}
+	for _, name := range n.t.Toolchains {
+		if err := r.sendArchive(ctx, name, n.platform); err != nil {
+			return nil, nil, err
+		}
+	}
+	res, msg, err := r.remote.Execute(ctx, key)
 	if err != nil {
-		return reapi.Digest{}, err
+		return nil, []byte(msg), err
+	}
+	var out []byte
+	logs := []reapi.Digest{}
+	for _, d := range []reapi.Digest{res.StdoutDigest, res.StderrDigest} {
+		if d.Hash != "" && d.Size > 0 {
+			logs = append(logs, d)
+		}
+	}
+	if err := r.remote.Download(ctx, r.store, logs); err == nil {
+		for _, d := range logs {
+			b, _ := r.store.Read(d)
+			out = append(out, b...)
+		}
+	}
+	if msg != "" {
+		out = append(out, msg...)
+	}
+	if res.ExitCode != 0 {
+		return res, out, nil
+	}
+	if err := r.download(ctx, res); err != nil {
+		return nil, out, fmt.Errorf("fetching what it made: %w", err)
+	}
+	return res, out, nil
+}
+
+// sendArchive uploads a toolchain's archive for platform, once.
+func (r *runner) sendArchive(ctx context.Context, name, platform string) error {
+	tc := r.tools.Get(name, platform)
+	if tc == nil {
+		return fmt.Errorf("toolchain %q isn't fetched for %s", name, platform)
+	}
+	r.mu.Lock()
+	_, done := r.archives[tc.Key]
+	r.mu.Unlock()
+	if done {
+		return nil
+	}
+	file, sum, size, err := r.fetcher.Archive(ctx, tc.Toolchain)
+	if err != nil {
+		return err
+	}
+	d := reapi.Digest{Hash: sum, Size: size}
+	if err := r.remote.UploadFile(ctx, file, d); err != nil {
+		return fmt.Errorf("uploading toolchain %q: %w", name, err)
+	}
+	r.mu.Lock()
+	r.archives[tc.Key] = archive{name: name, d: d}
+	r.mu.Unlock()
+	return nil
+}
+
+// fetch takes a remote result for n: its outputs into the store, and
+// the result into the local cache.
+func (r *runner) fetch(ctx context.Context, n *node, key reapi.Digest, res *reapi.ActionResult) error {
+	if err := r.download(ctx, res); err != nil {
+		return err
+	}
+	if err := n.check(res); err != nil {
+		return err
+	}
+	if err := n.setResult(r.store, res); err != nil {
+		return err
+	}
+	return r.store.PutAction(key, res)
+}
+
+// download fetches the outputs of a result the store lacks.
+func (r *runner) download(ctx context.Context, res *reapi.ActionResult) error {
+	var ds []reapi.Digest
+	for _, f := range res.OutputFiles {
+		ds = append(ds, f.Digest)
+	}
+	var trees []reapi.Digest
+	for _, d := range res.OutputDirectories {
+		trees = append(trees, d.Tree)
+	}
+	if err := r.remote.Download(ctx, r.store, append(ds, trees...)); err != nil {
+		return err
+	}
+	ds = ds[:0]
+	for _, t := range trees {
+		files, err := TreeFiles(r.store, t)
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			ds = append(ds, f.Digest)
+		}
+	}
+	return r.remote.Download(ctx, r.store, ds)
+}
+
+// share adds a result that ran here to the remote cache.
+func (r *runner) share(ctx context.Context, key reapi.Digest, res *reapi.ActionResult) error {
+	var ds []reapi.Digest
+	for _, f := range res.OutputFiles {
+		ds = append(ds, f.Digest)
+	}
+	for _, d := range res.OutputDirectories {
+		ds = append(ds, d.Tree)
+		files, err := TreeFiles(r.store, d.Tree)
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			ds = append(ds, f.Digest)
+		}
+	}
+	for _, d := range []reapi.Digest{res.StdoutDigest, res.StderrDigest} {
+		if d.Hash != "" && d.Size > 0 {
+			ds = append(ds, d)
+		}
+	}
+	if err := r.remote.Upload(ctx, r.store, ds); err != nil {
+		return err
+	}
+	return r.remote.PutActionResult(ctx, key, res)
+}
+
+// key stores the action's input root, command and action, and returns
+// the action's digest, and the digests of all three.
+func (r *runner) key(cmd *reapi.Command, files []File, dir string) (reapi.Digest, []reapi.Digest, error) {
+	root, blobs, err := buildTree(r.store, files, []string{dir})
+	if err != nil {
+		return reapi.Digest{}, nil, err
 	}
 	cd, err := r.store.Put(cmd.Marshal())
 	if err != nil {
-		return reapi.Digest{}, err
+		return reapi.Digest{}, nil, err
 	}
-	return r.store.Put((&reapi.Action{CommandDigest: cd, InputRootDigest: root}).Marshal())
+	ad, err := r.store.Put((&reapi.Action{CommandDigest: cd, InputRootDigest: root}).Marshal())
+	return ad, append(blobs, cd, ad), err
 }
 
 // complete reports whether every output of a cached result is still in
@@ -297,144 +583,107 @@ func (r *runner) complete(res *reapi.ActionResult) bool {
 			return false
 		}
 	}
+	for _, d := range res.OutputDirectories {
+		if !r.store.Has(d.Tree) {
+			return false
+		}
+		files, err := TreeFiles(r.store, d.Tree)
+		if err != nil {
+			return false
+		}
+		for _, f := range files {
+			if !r.store.Has(f.Digest) {
+				return false
+			}
+		}
+	}
 	return true
 }
 
-func (n *node) setResult(res *reapi.ActionResult) {
+// check reports what n says it makes and res doesn't have.
+func (n *node) check(res *reapi.ActionResult) error {
+	files, dirs := map[string]bool{}, map[string]bool{}
+	for _, f := range res.OutputFiles {
+		files[f.Path] = true
+	}
+	for _, d := range res.OutputDirectories {
+		dirs[d.Path] = true
+	}
+	for _, o := range n.outs {
+		switch {
+		case dirs[o]:
+			return fmt.Errorf("%s is a directory: name it in out_dirs", o)
+		case !files[o]:
+			return fmt.Errorf("it didn't make %s", o)
+		}
+	}
+	for _, o := range n.outDirs {
+		switch {
+		case files[o]:
+			return fmt.Errorf("%s is a file: name it in outs", o)
+		case !dirs[o]:
+			return fmt.Errorf("it didn't make the directory %s", o)
+		}
+	}
+	return nil
+}
+
+// setResult keeps what n made for the actions using it.
+func (n *node) setResult(s *cas.Store, res *reapi.ActionResult) error {
 	n.result = map[string]reapi.OutputFile{}
 	for _, f := range res.OutputFiles {
 		n.result[path.Join(n.dir, f.Path)] = f
 	}
-}
-
-// local runs cmd in a fresh sandbox holding files, and stores what it
-// makes. The output is its stdout and stderr as they came.
-func (r *runner) local(ctx context.Context, n *node, cmd *reapi.Command, files []file) (*reapi.ActionResult, []byte, error) {
-	box, err := os.MkdirTemp(r.sandboxes, "a")
-	if err != nil {
-		return nil, nil, err
-	}
-	defer removeAll(box)
-	root, tmp, home := filepath.Join(box, "root"), filepath.Join(box, "tmp"), filepath.Join(box, "home")
-	for _, d := range []string{tmp, home} {
-		if err := os.Mkdir(d, 0o755); err != nil {
-			return nil, nil, err
-		}
-	}
-	for _, f := range files {
-		dst := filepath.Join(root, filepath.FromSlash(f.path))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return nil, nil, err
-		}
-		if err := r.store.Link(f.digest, dst, f.executable); err != nil {
-			return nil, nil, err
-		}
-	}
-	wd := filepath.Join(root, filepath.FromSlash(cmd.WorkingDirectory))
-	for _, o := range cmd.OutputPaths {
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(wd, filepath.FromSlash(o))), 0o755); err != nil {
-			return nil, nil, err
-		}
-	}
-	if err := os.MkdirAll(wd, 0o755); err != nil {
-		return nil, nil, err
-	}
-
-	spec := sandbox.Spec{Args: cmd.Arguments, Dir: wd, Writable: []string{box}, Network: hasTag(n.t, NetworkTag)}
-	// Besides the key's environment: where the toolchains are, their
-	// caches, and a home and temporary directory of its own.
-	var dirs []string
-	for _, name := range n.t.Toolchains {
-		tc := r.tools.Toolchains[name]
-		r.tools.Use(tc)
-		dirs = append(dirs, tc.Dirs...)
-		spec.Readable = append(spec.Readable, tc.Dir)
-		if len(tc.Caches) > 0 {
-			spec.Writable = append(spec.Writable, tc.CacheDir())
-		}
-		spec.Env = append(spec.Env, r.tools.Env(tc)...)
-		if name == "go" && r.tools.GoModCache != "" {
-			if err := os.MkdirAll(r.tools.GoModCache, 0o755); err != nil {
-				return nil, nil, err
-			}
-			spec.Readable = append(spec.Readable, r.tools.GoModCache)
-		}
-	}
-	spec.Env = append(spec.Env, "HOME="+home, "TMPDIR="+tmp)
-	for _, v := range cmd.Env {
-		if v.Name == "PATH" && len(dirs) > 0 {
-			v.Value = strings.Join(dirs, string(os.PathListSeparator)) + string(os.PathListSeparator) + v.Value
-		}
-		spec.Env = append(spec.Env, v.Name+"="+v.Value)
-	}
-	var c *exec.Cmd
-	if r.noSandbox {
-		c = sandbox.Direct(ctx, spec)
-	} else if c, err = sandbox.Command(ctx, spec); err != nil {
-		return nil, nil, err
-	}
-	var stdout, stderr bytes.Buffer
-	all := &lockedBuffer{}
-	c.Stdout = multi{&stdout, all}
-	c.Stderr = multi{&stderr, all}
-	err = c.Run()
-	res := &reapi.ActionResult{}
-	var exit *exec.ExitError
-	switch {
-	case ctx.Err() != nil:
-		return nil, all.Bytes(), ctx.Err()
-	case errors.As(err, &exit):
-		res.ExitCode = int32(exit.ExitCode()) // -1 when a signal stopped it
-	case err != nil:
-		return nil, all.Bytes(), err
-	}
-	for _, b := range []struct {
-		buf *bytes.Buffer
-		d   *reapi.Digest
-	}{{&stdout, &res.StdoutDigest}, {&stderr, &res.StderrDigest}} {
-		if b.buf.Len() > 0 {
-			if *b.d, err = r.store.Put(b.buf.Bytes()); err != nil {
-				return nil, all.Bytes(), err
-			}
-		}
-	}
-	if res.ExitCode != 0 {
-		return res, all.Bytes(), nil
-	}
-	for _, o := range cmd.OutputPaths {
-		p := filepath.Join(wd, filepath.FromSlash(o))
-		fi, err := os.Lstat(p)
+	n.dirs = map[string][]File{}
+	for _, d := range res.OutputDirectories {
+		files, err := TreeFiles(s, d.Tree)
 		if err != nil {
-			return nil, all.Bytes(), fmt.Errorf("it didn't make %s", o)
+			return err
 		}
-		if !fi.Mode().IsRegular() {
-			return nil, all.Bytes(), fmt.Errorf("%s isn't a regular file", o)
-		}
-		d, err := r.store.PutFile(p)
-		if err != nil {
-			return nil, all.Bytes(), err
-		}
-		res.OutputFiles = append(res.OutputFiles, reapi.OutputFile{Path: o, Digest: d, Executable: fi.Mode()&0o111 != 0})
+		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+		n.dirs[path.Join(n.dir, d.Path)] = files
 	}
-	return res, all.Bytes(), nil
+	return nil
 }
 
 // place puts an out at dst, replacing what's there.
-func (r *runner) place(f reapi.OutputFile, dst string) error {
+func (r *runner) place(f File, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
 	tmp := fmt.Sprintf("%s.tmp%d", dst, os.Getpid())
-	os.Remove(tmp)
+	removeAll(tmp)
 	if err := r.store.Link(f.Digest, tmp, f.Executable); err != nil {
 		return err
+	}
+	if fi, err := os.Lstat(dst); err == nil && fi.IsDir() {
+		removeAll(dst)
 	}
 	return os.Rename(tmp, dst)
 }
 
-// removeAll removes a sandbox, even one whose command left read-only
-// directories behind.
-func removeAll(dir string) { fetch.RemoveAll(dir) }
+// placeDir puts an out directory at dst, replacing what's there.
+func (r *runner) placeDir(files []File, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp%d", dst, os.Getpid())
+	removeAll(tmp)
+	if err := os.Mkdir(tmp, 0o755); err != nil {
+		return err
+	}
+	for _, f := range files {
+		p := filepath.Join(tmp, filepath.FromSlash(f.Path))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if err := r.store.Link(f.Digest, p, f.Executable); err != nil {
+			return err
+		}
+	}
+	removeAll(dst)
+	return os.Rename(tmp, dst)
+}
 
 func hasTag(t *build.Target, tag string) bool {
 	for _, x := range t.Tags {
@@ -443,33 +692,4 @@ func hasTag(t *build.Target, tag string) bool {
 		}
 	}
 	return false
-}
-
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) Bytes() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Bytes()
-}
-
-// multi writes to each writer; unlike io.MultiWriter it's two named
-// fields, enough for stdout and stderr.
-type multi struct {
-	a *bytes.Buffer
-	b *lockedBuffer
-}
-
-func (m multi) Write(p []byte) (int, error) {
-	m.a.Write(p)
-	return m.b.Write(p)
 }

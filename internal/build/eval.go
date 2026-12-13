@@ -152,6 +152,35 @@ func evalEnv(a *hclsyntax.Attribute, ctx *hcl.EvalContext) (map[string]string, h
 	return out, diags
 }
 
+// ReservedProperty reports whether a platform property is one everything
+// sets itself.
+func ReservedProperty(name string) bool {
+	return name == "toolchains" || name == "network" || strings.HasPrefix(name, "toolchain:")
+}
+
+// evalProperties reads platform: a map of property names to strings.
+func evalProperties(a *hclsyntax.Attribute, ctx *hcl.EvalContext) (map[string]string, hcl.Diagnostics) {
+	v, diags := a.Expr.Value(ctx)
+	if diags.HasErrors() || !known(v) || v.IsNull() {
+		return nil, diags
+	}
+	mv, err := convert.Convert(v, cty.Map(cty.String))
+	if err != nil {
+		return nil, append(diags, errorAt(a.Expr.Range(), "Incorrect argument type", "%s has to be a map of strings, like { OSFamily = \"linux\" }.", a.Name))
+	}
+	out := map[string]string{}
+	for k, e := range mv.AsValueMap() {
+		if k == "" || ReservedProperty(k) {
+			return nil, append(diags, errorAt(a.Expr.Range(), "Invalid platform property", "%q can't be set: everything fills it in.", k))
+		}
+		if e.IsNull() {
+			return nil, append(diags, errorAt(a.Expr.Range(), "Incorrect argument value", "%s.%s can't be null.", a.Name, k))
+		}
+		out[k] = e.AsString()
+	}
+	return out, diags
+}
+
 func validEnvName(s string) bool {
 	if s == "" {
 		return false

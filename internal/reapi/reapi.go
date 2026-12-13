@@ -69,6 +69,10 @@ type Command struct {
 	Platform         Platform
 	WorkingDirectory string
 	OutputPaths      []string
+	// OutputFiles and OutputDirectories are what clients older than
+	// OutputPaths send. Marshal leaves them out when they're empty.
+	OutputFiles       []string
+	OutputDirectories []string
 }
 
 // An Action is a Command over an input root: its digest is the action
@@ -78,6 +82,7 @@ type Action struct {
 	InputRootDigest Digest
 	Timeout         time.Duration
 	DoNotCache      bool
+	Platform        Platform
 }
 
 // An OutputFile is a file an action made, its path relative to the
@@ -88,12 +93,27 @@ type OutputFile struct {
 	Executable bool
 }
 
+// An OutputDirectory is a directory an action made, its path relative
+// to the working directory. Tree is the digest of a Tree message holding
+// every directory in it.
+type OutputDirectory struct {
+	Path string
+	Tree Digest
+}
+
+// A Tree is a directory and every directory below it.
+type Tree struct {
+	Root     *Directory
+	Children []*Directory
+}
+
 // An ActionResult is what the action cache holds for an action.
 type ActionResult struct {
-	OutputFiles  []OutputFile
-	ExitCode     int32
-	StdoutDigest Digest
-	StderrDigest Digest
+	OutputFiles       []OutputFile
+	OutputDirectories []OutputDirectory
+	ExitCode          int32
+	StdoutDigest      Digest
+	StderrDigest      Digest
 }
 
 // The wire types this package uses.
@@ -182,6 +202,8 @@ func (c *Command) Marshal() []byte {
 		ve.str(2, v.Value)
 		e.bytes(2, ve)
 	}
+	e.strs(3, c.OutputFiles)
+	e.strs(4, c.OutputDirectories)
 	if len(c.Platform) > 0 {
 		e.bytes(5, c.Platform.Marshal())
 	}
@@ -214,6 +236,9 @@ func (a *Action) Marshal() []byte {
 		e.bytes(6, de)
 	}
 	e.boolean(7, a.DoNotCache)
+	if len(a.Platform) > 0 {
+		e.bytes(10, a.Platform.Marshal())
+	}
 	return e
 }
 
@@ -226,6 +251,12 @@ func (r *ActionResult) Marshal() []byte {
 		fe.bytes(2, f.Digest.Marshal())
 		fe.boolean(4, f.Executable)
 		e.bytes(2, fe)
+	}
+	for _, d := range r.OutputDirectories {
+		var de enc
+		de.str(1, d.Path)
+		de.digest(3, d.Tree)
+		e.bytes(3, de)
 	}
 	e.varint(4, uint64(int64(r.ExitCode)))
 	e.digest(6, r.StdoutDigest)
@@ -319,6 +350,19 @@ func UnmarshalActionResult(b []byte) (*ActionResult, error) {
 				return err
 			})
 			r.OutputFiles = append(r.OutputFiles, f)
+		case 3:
+			var d OutputDirectory
+			err = fields(data, func(num int, v uint64, data []byte) error {
+				var err error
+				switch num {
+				case 1:
+					d.Path = string(data)
+				case 3:
+					d.Tree, err = UnmarshalDigest(data)
+				}
+				return err
+			})
+			r.OutputDirectories = append(r.OutputDirectories, d)
 		case 4:
 			r.ExitCode = int32(v)
 		case 6:

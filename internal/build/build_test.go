@@ -254,7 +254,7 @@ func TestErrors(t *testing.T) {
 		{"src in subpackage", map[string]string{"BUILD.hcl": `group "x" { srcs = ["sub/a.go"] }`, "sub/BUILD.hcl": ``, "sub/a.go": ""}, []string{"sub/a.go is in package //sub"}},
 		{"src leaves package", map[string]string{"BUILD.hcl": `group "x" { srcs = ["../a.go"] }`}, []string{"leaves the package"}},
 		{"bad label", map[string]string{"BUILD.hcl": `group "x" { deps = ["lib"] }`}, []string{"a label starts with //, @ or :"}},
-		{"genrule needs cmd", map[string]string{"BUILD.hcl": `genrule "x" { outs = ["a"] }`}, []string{"A genrule needs cmd and outs"}},
+		{"genrule needs cmd", map[string]string{"BUILD.hcl": `genrule "x" { outs = ["a"] }`}, []string{"A genrule needs cmd, and outs or out_dirs"}},
 		{"group takes no cmd", map[string]string{"BUILD.hcl": `group "x" { cmd = "true" }`}, []string{"A group takes only srcs, deps and tags, not cmd"}},
 		{"duplicate out", map[string]string{"BUILD.hcl": "genrule \"a\" {\n  outs = [\"o\"]\n  cmd = \"x\"\n}\ngenrule \"b\" {\n  outs = [\"o\"]\n  cmd = \"x\"\n}"}, []string{"Duplicate out", "//:b makes o, which //:a already makes"}},
 		{"circular locals", map[string]string{"BUILD.hcl": "locals {\n  a = local.b\n  b = local.a\n}"}, []string{"Circular locals", "local.a refers to itself"}},

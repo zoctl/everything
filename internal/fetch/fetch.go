@@ -41,6 +41,10 @@ type Fetcher struct {
 	GoReleases string
 	// Log hears what's being fetched, one line at a time.
 	Log func(format string, args ...any)
+	// KeysOnly is for actions that run on remote workers: All works out
+	// each toolchain's key without unpacking it here, and fetches no Go
+	// modules.
+	KeysOnly bool
 
 	mu       sync.Mutex
 	done     map[string]bool
@@ -62,10 +66,55 @@ type Toolchain struct {
 
 // Tools is what a set of actions needs fetched.
 type Tools struct {
+	// Toolchains are this platform's, by name.
 	Toolchains map[string]*Toolchain
+	// Foreign are the toolchains of targets for another platform, by
+	// os_arch and name: their keys only, as remote workers unpack them.
+	Foreign map[string]map[string]*Toolchain
 	// GoModCache is the module cache the go toolchain's actions read,
 	// "" when there's no go toolchain.
 	GoModCache string
+}
+
+// Get returns the toolchain named name for platform, an os_arch.
+func (t *Tools) Get(name, platform string) *Toolchain {
+	if platform == build.Platform() {
+		return t.Toolchains[name]
+	}
+	return t.Foreign[platform][name]
+}
+
+// Key is what an action's cache key holds for a toolchain: everything
+// about it that decides what its tools do, and what a remote worker
+// needs to unpack it.
+func Key(sum, strip string, path, caches []string) string {
+	return fmt.Sprintf("sha256:%s strip:%s path:%s caches:%s", sum, strip, strings.Join(path, ":"), strings.Join(caches, ","))
+}
+
+// ParseKey takes a Key apart.
+func ParseKey(key string) (sum, strip string, path, caches []string, err error) {
+	bad := fmt.Errorf("%q isn't a toolchain key", key)
+	rest, ok := strings.CutPrefix(key, "sha256:")
+	i, j, k := strings.Index(rest, " strip:"), strings.Index(rest, " path:"), strings.LastIndex(rest, " caches:")
+	if !ok || i < 0 || j < i || k < j {
+		return "", "", nil, nil, bad
+	}
+	sum, strip = rest[:i], rest[i+len(" strip:"):j]
+	if b, err := hex.DecodeString(sum); err != nil || len(b) != sha256.Size {
+		return "", "", nil, nil, bad
+	}
+	if p := rest[j+len(" path:") : k]; p != "" {
+		path = strings.Split(p, ":")
+	}
+	if c := rest[k+len(" caches:"):]; c != "" {
+		caches = strings.Split(c, ",")
+	}
+	for _, p := range append([]string{strip}, path...) {
+		if p != "" && p != "." && (strings.HasPrefix(p, "/") || !fs.ValidPath(p)) {
+			return "", "", nil, nil, bad
+		}
+	}
+	return sum, strip, path, caches, nil
 }
 
 // Env returns the variables tc's actions get outside their cache key:
@@ -115,20 +164,25 @@ func (f *Fetcher) client() *http.Client {
 // All fetches what the closure of roots needs: the toolchains its
 // targets name, and the modules of its go_module targets.
 func (f *Fetcher) All(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.Label) (*Tools, error) {
-	tools := &Tools{Toolchains: map[string]*Toolchain{}}
+	tools := &Tools{Toolchains: map[string]*Toolchain{}, Foreign: map[string]map[string]*Toolchain{}}
 	closure := g.Closure(roots)
+	host := build.Platform()
+	type need struct{ name, platform string }
+	var needs []need
+	seen := map[need]bool{}
 	var names []string
 	for _, l := range closure {
 		t := g.Target(l)
 		for _, n := range t.Toolchains {
-			if tools.Toolchains[n] != nil {
+			nd := need{n, build.OSArch(t.Platform)}
+			if seen[nd] {
 				continue
 			}
-			btc := w.Toolchains[n]
-			if btc == nil {
+			seen[nd] = true
+			if w.Toolchains[n] == nil {
 				return nil, fmt.Errorf("%s needs toolchain %q: declare it with toolchain %q { ... } in %s", l, n, n, filepath.Join(w.Root, build.ConfigFile))
 			}
-			tools.Toolchains[n] = nil
+			needs = append(needs, nd)
 			names = append(names, n)
 		}
 	}
@@ -136,18 +190,39 @@ func (f *Fetcher) All(ctx context.Context, w *build.Workspace, g *graph.Graph, r
 	if err := f.Pick(ctx, w, names); err != nil {
 		return nil, err
 	}
-	for _, n := range names {
-		tc, err := f.Toolchain(ctx, w.Toolchains[n])
+	sort.Slice(needs, func(i, j int) bool {
+		if needs[i].name != needs[j].name {
+			return needs[i].name < needs[j].name
+		}
+		return needs[i].platform < needs[j].platform
+	})
+	for _, nd := range needs {
+		if nd.platform == host && !f.KeysOnly {
+			tc, err := f.Toolchain(ctx, w.Toolchains[nd.name])
+			if err != nil {
+				return nil, err
+			}
+			tools.Toolchains[nd.name] = tc
+			continue
+		}
+		tc, err := f.keyOnly(ctx, w.Toolchains[nd.name], nd.platform)
 		if err != nil {
 			return nil, err
 		}
-		tools.Toolchains[n] = tc
+		if nd.platform == host {
+			tools.Toolchains[nd.name] = tc
+			continue
+		}
+		if tools.Foreign[nd.platform] == nil {
+			tools.Foreign[nd.platform] = map[string]*Toolchain{}
+		}
+		tools.Foreign[nd.platform][nd.name] = tc
 	}
 	if err := f.writeLock(w); err != nil {
 		return nil, err
 	}
 	goTC := tools.Toolchains["go"]
-	if goTC == nil {
+	if goTC == nil || f.KeysOnly {
 		return tools, nil
 	}
 	tools.GoModCache = filepath.Join(f.Dir, "gomod")
@@ -187,6 +262,106 @@ func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchai
 		}
 		sum = got
 	}
+	return f.unpacked(tc, sum)
+}
+
+// keyOnly returns tc for platform without unpacking it: what its
+// actions' keys hold, for a worker to unpack. A platform the lock has no
+// sum for has its archive downloaded and summed.
+func (f *Fetcher) keyOnly(ctx context.Context, tc *build.Toolchain, platform string) (*Toolchain, error) {
+	ptc, err := tc.For(platform)
+	if err != nil {
+		return nil, fmt.Errorf("toolchain %q: %w", tc.Name, err)
+	}
+	if ptc.SHA256 == "" {
+		if tc.Pinned {
+			return nil, fmt.Errorf("toolchain %q has no sha256 for %s; add %s = \"...\" to its sha256", tc.Name, platform, platform)
+		}
+		_, sum, _, err := f.Archive(ctx, ptc)
+		if err != nil {
+			return nil, err
+		}
+		if err := tc.Lock(tc.Version, map[string]string{platform: sum}); err != nil {
+			return nil, err
+		}
+		if ptc, err = tc.For(platform); err != nil {
+			return nil, err
+		}
+	}
+	return &Toolchain{Toolchain: ptc, Key: Key(ptc.SHA256, ptc.Strip, ptc.Path, ptc.Caches)}, nil
+}
+
+// Archive returns tc's archive as a file in the cache's archives/, with
+// its sha256 and size, downloading it when it isn't there: what a
+// remote worker is sent to unpack.
+func (f *Fetcher) Archive(ctx context.Context, tc *build.Toolchain) (string, string, int64, error) {
+	dir := filepath.Join(f.Dir, "archives")
+	if tc.SHA256 != "" {
+		p := filepath.Join(dir, tc.SHA256)
+		if fi, err := os.Stat(p); err == nil {
+			gc.Touch(p, fi)
+			return p, tc.SHA256, fi.Size(), nil
+		}
+	}
+	if tc.URL == "" {
+		return "", "", 0, fmt.Errorf("toolchain %q has no version picked yet; everything lock picks one", tc.Name)
+	}
+	archive, sum, err := f.download(ctx, tc)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("toolchain %q: %w", tc.Name, err)
+	}
+	defer os.Remove(archive.Name())
+	defer archive.Close()
+	fi, err := archive.Stat()
+	if err != nil {
+		return "", "", 0, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", 0, err
+	}
+	p := filepath.Join(dir, sum)
+	if err := os.Rename(archive.Name(), p); err != nil {
+		return "", "", 0, err
+	}
+	return p, sum, fi.Size(), nil
+}
+
+// Unpacked returns the toolchain a Key names as actions get it, from
+// the cache's toolchains/, unpacking archive, a file with that sha256,
+// when it isn't there yet. A nil archive only looks.
+func (f *Fetcher) Unpacked(name, key string, archive func() (*os.File, error)) (*Toolchain, error) {
+	sum, strip, path, caches, err := ParseKey(key)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(f.Dir, "toolchains", sum)
+	if !exists(dir) {
+		if archive == nil {
+			return nil, fmt.Errorf("toolchain %q isn't unpacked here", name)
+		}
+		a, err := archive()
+		if err != nil {
+			return nil, fmt.Errorf("toolchain %q: %w", name, err)
+		}
+		defer a.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, a); err != nil {
+			return nil, err
+		}
+		if got := hex.EncodeToString(h.Sum(nil)); got != sum {
+			return nil, fmt.Errorf("toolchain %q: its archive has sha256 %s, not %s", name, got, sum)
+		}
+		f.log("unpack toolchain %s %s", name, sum)
+		if err := f.unpackInto(a, sum); err != nil {
+			return nil, fmt.Errorf("toolchain %q: %w", name, err)
+		}
+	}
+	tc := &build.Toolchain{Name: name, Strip: strip, Path: path, Caches: caches, SHA256: sum, Platform: build.Platform()}
+	return f.unpacked(tc, sum)
+}
+
+// unpacked returns tc as actions get it, from toolchains/<sum>.
+func (f *Fetcher) unpacked(tc *build.Toolchain, sum string) (*Toolchain, error) {
 	dir := filepath.Join(f.Dir, "toolchains", sum)
 	gc.Touch(dir, nil)
 	out := &Toolchain{
@@ -194,7 +369,7 @@ func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchai
 		Dir:       dir,
 		Root:      filepath.Join(dir, filepath.FromSlash(tc.Strip)),
 		cacheDir:  filepath.Join(f.Dir, "caches", sum),
-		Key:       fmt.Sprintf("sha256:%s strip:%s path:%s", sum, tc.Strip, strings.Join(tc.Path, ":")),
+		Key:       Key(sum, tc.Strip, tc.Path, tc.Caches),
 	}
 	for _, p := range tc.Path {
 		out.Dirs = append(out.Dirs, filepath.Join(out.Root, filepath.FromSlash(p)))
@@ -218,67 +393,103 @@ func exists(p string) bool {
 
 // unpackURL downloads tc's archive, checks it against tc.SHA256 when
 // there's one, and unpacks it into the cache's toolchains/<sha256>,
-// returning the sha256.
+// returning the sha256. An archive already in archives/ isn't
+// downloaded again.
 func (f *Fetcher) unpackURL(ctx context.Context, tc *build.Toolchain) (string, error) {
+	var archive *os.File
+	got := tc.SHA256
+	if got != "" {
+		archive, _ = os.Open(filepath.Join(f.Dir, "archives", got))
+	}
+	if archive == nil {
+		var err error
+		if archive, got, err = f.download(ctx, tc); err != nil {
+			return "", err
+		}
+		defer os.Remove(archive.Name())
+	}
+	defer archive.Close()
+	if exists(filepath.Join(f.Dir, "toolchains", got)) {
+		return got, nil
+	}
+	if err := f.unpackInto(archive, got); err != nil {
+		return "", fmt.Errorf("%s: %w", tc.URL, err)
+	}
+	return got, nil
+}
+
+// download gets tc's archive into a temporary file, checked against
+// tc.SHA256 when there's one, and returns it with its sha256.
+func (f *Fetcher) download(ctx context.Context, tc *build.Toolchain) (*os.File, string, error) {
 	tmpDir := filepath.Join(f.Dir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
-		return "", err
+		return nil, "", err
 	}
 	f.log("fetch %s", tc.URL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tc.URL, nil)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	resp, err := f.client().Do(req)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", tc.URL, resp.Status)
+		return nil, "", fmt.Errorf("%s: %s", tc.URL, resp.Status)
 	}
 	archive, err := os.CreateTemp(tmpDir, "archive")
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	defer os.Remove(archive.Name())
-	defer archive.Close()
+	fail := func(err error) (*os.File, string, error) {
+		archive.Close()
+		os.Remove(archive.Name())
+		return nil, "", err
+	}
 	h := sha256.New()
 	if _, err := io.Copy(io.MultiWriter(archive, h), resp.Body); err != nil {
-		return "", fmt.Errorf("%s: %w", tc.URL, err)
+		return fail(fmt.Errorf("%s: %w", tc.URL, err))
 	}
 	got := hex.EncodeToString(h.Sum(nil))
 	if tc.SHA256 != "" && got != tc.SHA256 {
 		if tc.Pinned {
-			return "", fmt.Errorf("%s has sha256 %s, not the %s its toolchain block says", tc.URL, got, tc.SHA256)
+			return fail(fmt.Errorf("%s has sha256 %s, not the %s its toolchain block says", tc.URL, got, tc.SHA256))
 		}
-		return "", fmt.Errorf("%s has sha256 %s, not the %s %s says; if the archive changed on purpose, everything lock -upgrade takes the new one", tc.URL, got, tc.SHA256, build.LockFile)
+		return fail(fmt.Errorf("%s has sha256 %s, not the %s %s says; if the archive changed on purpose, everything lock -upgrade takes the new one", tc.URL, got, tc.SHA256, build.LockFile))
 	}
-	dir := filepath.Join(f.Dir, "toolchains", got)
-	if exists(dir) {
-		return got, nil
+	return archive, got, nil
+}
+
+// unpackInto unpacks archive, whose sha256 is sum, into the cache's
+// toolchains/<sum>, read-only.
+func (f *Fetcher) unpackInto(archive *os.File, sum string) error {
+	tmpDir := filepath.Join(f.Dir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return err
 	}
+	dir := filepath.Join(f.Dir, "toolchains", sum)
 	tmp, err := os.MkdirTemp(tmpDir, "toolchain")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer RemoveAll(tmp)
 	if err := unpack(archive, tmp); err != nil {
-		return "", fmt.Errorf("%s: %w", tc.URL, err)
+		return err
 	}
 	if err := readOnly(tmp); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.Rename(tmp, dir); err != nil {
 		if exists(dir) {
-			return got, nil // another build unpacked it first
+			return nil // another build unpacked it first
 		}
-		return "", err
+		return err
 	}
-	return got, os.Chmod(dir, 0o555)
+	return os.Chmod(dir, 0o555)
 }
 
 // unpack unpacks a .tar.gz, .tar or .zip into dir, by its first bytes.

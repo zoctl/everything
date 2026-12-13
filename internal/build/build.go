@@ -44,15 +44,24 @@ type Target struct {
 	Test  bool
 	Srcs  []string // source files, slash paths from the repo root
 	Outs  []string // generated files, slash paths from the repo root
-	Refs  []Ref    // srcs' targets, then deps, then tools
-	Cmd   string
-	Env   map[string]string
-	Tags  []string
+	// OutDirs are directories cmd makes, slash paths from the repo
+	// root: whatever files it leaves in them are its outs too.
+	OutDirs []string
+	Refs    []Ref // srcs' targets, then deps, then tools
+	Cmd     string
+	Env     map[string]string
+	Tags    []string
 	// Toolchains name the workspace's toolchain blocks whose tools cmd
 	// runs.
 	Toolchains []string
-	Range      hcl.Range
+	// Platform is what the action needs of the machine running it, for
+	// remote workers: properties like OSFamily and ISA, or a site's own.
+	Platform map[string]string
+	Range    hcl.Range
 }
+
+// Makes reports whether t has outs or out_dirs.
+func (t *Target) Makes() bool { return len(t.Outs)+len(t.OutDirs) > 0 }
 
 // RefsOf returns the labels t refers to as kind, in order.
 func (t *Target) RefsOf(kind RefKind) []label.Label {
@@ -266,6 +275,7 @@ func (w *Workspace) loadPackage(t *tree, pkg string, inferred []Inferred) hcl.Di
 
 	// Outs belong to one target each, and srcs can name them.
 	outs := map[string]*Target{}
+	dirs := map[string]*Target{}
 	for _, p := range todo {
 		for _, o := range p.t.Outs {
 			if prev := outs[o]; prev != nil {
@@ -274,6 +284,24 @@ func (w *Workspace) loadPackage(t *tree, pkg string, inferred []Inferred) hcl.Di
 			}
 			outs[o] = p.t
 		}
+		for _, o := range p.t.OutDirs {
+			if prev := outs[o]; prev != nil {
+				diags = append(diags, errorAt(p.t.Range, "Duplicate out", "%s makes %s, which %s already makes.", p.t.Label, o, prev.Label))
+				continue
+			}
+			outs[o], dirs[o] = p.t, p.t
+		}
+	}
+	// Nothing else goes inside a directory a target makes.
+	for _, p := range todo {
+		for _, o := range append(append([]string(nil), p.t.Outs...), p.t.OutDirs...) {
+			if owner := inDir(dirs, path.Dir(o)); owner != nil {
+				diags = append(diags, errorAt(p.t.Range, "Duplicate out", "%s makes %s, which is inside a directory %s makes.", p.t.Label, o, owner.Label))
+			}
+		}
+	}
+	for d, t := range dirs {
+		outs[d+"/"] = t
 	}
 	for _, p := range todo {
 		diags = append(diags, pl.resolveSrcs(p, outs)...)
@@ -365,7 +393,7 @@ func ready(a *hclsyntax.Attribute, todo map[string]*hclsyntax.Attribute) bool {
 	return true
 }
 
-var targetAttrs = map[string]bool{"srcs": true, "deps": true, "outs": true, "tools": true, "toolchains": true, "cmd": true, "env": true, "tags": true}
+var targetAttrs = map[string]bool{"srcs": true, "deps": true, "outs": true, "out_dirs": true, "tools": true, "toolchains": true, "cmd": true, "env": true, "tags": true, "platform": true}
 
 // target reads one target block and fills in its rule's defaults.
 func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl.Diagnostics) {
@@ -396,7 +424,7 @@ func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl
 	set := map[string]bool{}
 	for _, a := range sortedAttrs(b.Body) {
 		if !targetAttrs[a.Name] {
-			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A target takes srcs, deps, outs, tools, toolchains, cmd, env and tags, not %s.", a.Name))
+			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A target takes srcs, deps, outs, out_dirs, tools, toolchains, cmd, env, tags and platform, not %s.", a.Name))
 			continue
 		}
 		set[a.Name] = true
@@ -431,6 +459,19 @@ func (pl *pkgLoader) target(b *hclsyntax.Block, locals cty.Value) (*pending, hcl
 				}
 				t.Outs = append(t.Outs, o)
 			}
+		case "out_dirs":
+			var dirs []string
+			var ranges []hcl.Range
+			dirs, ranges, ds = evalStrings(a, ctx)
+			for i, o := range dirs {
+				if err := pl.checkPath(o); err != nil {
+					ds = append(ds, errorAt(ranges[i], "Invalid out", "out_dirs: %v.", err))
+					continue
+				}
+				t.OutDirs = append(t.OutDirs, o)
+			}
+		case "platform":
+			t.Platform, ds = evalProperties(a, ctx)
 		case "cmd":
 			t.Cmd, ds = evalString(a, ctx)
 		case "toolchains":
@@ -463,6 +504,9 @@ func (pl *pkgLoader) defaults(p *pending, set map[string]bool) hcl.Diagnostics {
 	diags := checkKind(t, set)
 	for i, o := range t.Outs {
 		t.Outs[i] = path.Join(pl.pkg.Pkg, o)
+	}
+	for i, o := range t.OutDirs {
+		t.OutDirs[i] = path.Join(pl.pkg.Pkg, o)
 	}
 	return diags
 }
@@ -527,6 +571,9 @@ func (pl *pkgLoader) applyRule(p *pending, rule *Rule, set map[string]bool) {
 	if !set["outs"] && rule.set["outs"] {
 		t.Outs, set["outs"] = append([]string(nil), rule.Outs...), true
 	}
+	if !set["out_dirs"] && rule.set["out_dirs"] {
+		t.OutDirs, set["out_dirs"] = append([]string(nil), rule.OutDirs...), true
+	}
 	if !set["toolchains"] && rule.set["toolchains"] {
 		t.Toolchains, set["toolchains"] = append([]string(nil), rule.Toolchains...), true
 	}
@@ -549,6 +596,16 @@ func (pl *pkgLoader) applyRule(p *pending, rule *Rule, set map[string]bool) {
 		}
 		t.Env, set["env"] = env, true
 	}
+	if rule.set["platform"] {
+		plat := map[string]string{}
+		for k, v := range rule.Platform {
+			plat[k] = v
+		}
+		for k, v := range t.Platform {
+			plat[k] = v
+		}
+		t.Platform, set["platform"] = plat, true
+	}
 }
 
 // checkKind checks what the built-in kinds need. Rule kinds can be
@@ -556,8 +613,8 @@ func (pl *pkgLoader) applyRule(p *pending, rule *Rule, set map[string]bool) {
 func checkKind(t *Target, set map[string]bool) hcl.Diagnostics {
 	switch t.Kind {
 	case KindGenrule:
-		if t.Cmd == "" || len(t.Outs) == 0 {
-			return hcl.Diagnostics{errorAt(t.Range, "Incomplete genrule", "A genrule needs cmd and outs.")}
+		if t.Cmd == "" || !t.Makes() {
+			return hcl.Diagnostics{errorAt(t.Range, "Incomplete genrule", "A genrule needs cmd, and outs or out_dirs.")}
 		}
 	case KindTest:
 		t.Test = true
@@ -565,7 +622,7 @@ func checkKind(t *Target, set map[string]bool) hcl.Diagnostics {
 			return hcl.Diagnostics{errorAt(t.Range, "Incomplete test", "A test needs cmd.")}
 		}
 	case KindGroup:
-		for _, a := range []string{"cmd", "outs", "tools", "toolchains", "env"} {
+		for _, a := range []string{"cmd", "outs", "out_dirs", "tools", "toolchains", "env", "platform"} {
 			if set[a] {
 				return hcl.Diagnostics{errorAt(t.Range, "Invalid group", "A group takes only srcs, deps and tags, not %s.", a)}
 			}
@@ -636,6 +693,12 @@ func (pl *pkgLoader) resolveSrcs(p *pending, outs map[string]*Target) hcl.Diagno
 		}
 		full := path.Join(pl.pkg.Pkg, s)
 		if owner := outs[full]; owner != nil {
+			refs = append(refs, Ref{To: owner.Label, Kind: Src, Range: p.ranges[i]})
+			continue
+		}
+		// A file in a directory another target makes: the target hands
+		// over the whole directory.
+		if owner := inDirSlash(outs, path.Dir(full)); owner != nil {
 			refs = append(refs, Ref{To: owner.Label, Kind: Src, Range: p.ranges[i]})
 			continue
 		}
@@ -790,6 +853,26 @@ func (w *Workspace) sourceFiles(l label.Label, trees map[*Repo]*tree) []string {
 		}
 	}
 	return out
+}
+
+// inDir returns the target making dir or a directory above it.
+func inDir(dirs map[string]*Target, dir string) *Target {
+	for d := dir; d != "." && d != "/" && d != ""; d = path.Dir(d) {
+		if t := dirs[d]; t != nil {
+			return t
+		}
+	}
+	return nil
+}
+
+// inDirSlash is inDir over the outs map, where directories end in "/".
+func inDirSlash(outs map[string]*Target, dir string) *Target {
+	for d := dir; d != "." && d != "/" && d != ""; d = path.Dir(d) {
+		if t := outs[d+"/"]; t != nil {
+			return t
+		}
+	}
+	return nil
 }
 
 func contains(ss []string, s string) bool {

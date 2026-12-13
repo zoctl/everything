@@ -39,10 +39,12 @@ type TargetJSON struct {
 	Deps       []string          `json:"deps,omitempty"`
 	Tools      []string          `json:"tools,omitempty"`
 	Outs       []string          `json:"outs,omitempty"`
+	OutDirs    []string          `json:"out_dirs,omitempty"`
 	Toolchains []string          `json:"toolchains,omitempty"`
 	Cmd        string            `json:"cmd,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	Tags       []string          `json:"tags,omitempty"`
+	Platform   map[string]string `json:"platform,omitempty"`
 	Location   string            `json:"location"`
 }
 
@@ -57,10 +59,12 @@ func Target(t *build.Target) TargetJSON {
 		Deps:       strs(t.RefsOf(build.Dep)),
 		Tools:      strs(t.RefsOf(build.Tool)),
 		Outs:       t.Outs,
+		OutDirs:    t.OutDirs,
 		Toolchains: t.Toolchains,
 		Cmd:        t.Cmd,
 		Env:        t.Env,
 		Tags:       t.Tags,
+		Platform:   t.Platform,
 		Location:   fmt.Sprintf("%s:%d", t.Range.Filename, t.Range.Start.Line),
 	}
 }

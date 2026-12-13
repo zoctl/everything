@@ -98,10 +98,12 @@ type Rule struct {
 	Test       bool
 	Cmd        string
 	Outs       []string
+	OutDirs    []string
 	Tools      []label.Label
 	Toolchains []string
 	Env        map[string]string
 	Tags       []string
+	Platform   map[string]string
 	Range      hcl.Range
 
 	set map[string]bool
@@ -423,6 +425,16 @@ func (w *Workspace) readRule(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) 
 					ds = append(ds, errorAt(ranges[i], "Invalid out", "outs: %v.", err))
 				}
 			}
+		case "out_dirs":
+			var ranges []hcl.Range
+			rule.OutDirs, ranges, ds = evalStrings(a, ctx)
+			for i, o := range rule.OutDirs {
+				if err := cleanRel(o); err != nil {
+					ds = append(ds, errorAt(ranges[i], "Invalid out", "out_dirs: %v.", err))
+				}
+			}
+		case "platform":
+			rule.Platform, ds = evalProperties(a, ctx)
 		case "tools":
 			var ss []string
 			var ranges []hcl.Range

@@ -119,7 +119,76 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 // version.
 func isConstraint(v string) bool { return strings.ContainsAny(v, "<>=!~,") }
 
-func (tc *Toolchain) ctx() *hcl.EvalContext { return tc.ctxFor(runtime.GOOS, runtime.GOARCH) }
+func (tc *Toolchain) ctx() *hcl.EvalContext {
+	goos, goarch, _ := strings.Cut(tc.Platform, "_")
+	return tc.ctxFor(goos, goarch)
+}
+
+// For returns tc as another platform, an os_arch, gets it: its url, sum
+// and whatever else of the block uses os and arch.
+func (tc *Toolchain) For(platform string) (*Toolchain, error) {
+	if platform == tc.Platform {
+		return tc, nil
+	}
+	if _, _, ok := strings.Cut(platform, "_"); !ok {
+		return nil, fmt.Errorf("%q isn't an os_arch", platform)
+	}
+	c := *tc
+	c.Platform = platform
+	if diags := c.eval(); diags.HasErrors() {
+		return nil, diags
+	}
+	return &c, nil
+}
+
+// OSFamily and ISA name an os and an architecture as the Remote
+// Execution API's platform lexicon does.
+func OSFamily(goos string) string {
+	if goos == "darwin" {
+		return "macos"
+	}
+	return goos
+}
+
+func ISA(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "x86-64"
+	case "386":
+		return "x86-32"
+	case "arm64":
+		return "arm-a64"
+	case "arm":
+		return "arm-a32"
+	}
+	return goarch
+}
+
+// OSArch returns the os_arch a platform's OSFamily and ISA name, this
+// machine's for what it leaves out.
+func OSArch(platform map[string]string) string {
+	goos, goarch := runtime.GOOS, runtime.GOARCH
+	if v := platform["OSFamily"]; v != "" {
+		goos = strings.ToLower(v)
+		if goos == "macos" {
+			goos = "darwin"
+		}
+	}
+	switch v := platform["ISA"]; strings.ToLower(v) {
+	case "":
+	case "x86-64":
+		goarch = "amd64"
+	case "x86-32":
+		goarch = "386"
+	case "arm-a64":
+		goarch = "arm64"
+	case "arm-a32":
+		goarch = "arm"
+	default:
+		goarch = strings.ToLower(v)
+	}
+	return goos + "_" + goarch
+}
 
 func (tc *Toolchain) ctxFor(goos, goarch string) *hcl.EvalContext {
 	vars := map[string]cty.Value{
@@ -203,7 +272,8 @@ func (tc *Toolchain) eval() hcl.Diagnostics {
 	}
 	if tc.Name == "go" {
 		if !set["url"] && tc.Version != "" {
-			tc.URL = "https://go.dev/dl/go" + tc.Version + "." + runtime.GOOS + "-" + runtime.GOARCH + ".tar.gz"
+			goos, goarch, _ := strings.Cut(tc.Platform, "_")
+			tc.URL = "https://go.dev/dl/go" + tc.Version + "." + goos + "-" + goarch + ".tar.gz"
 		}
 		if !set["strip"] {
 			tc.Strip = "go"

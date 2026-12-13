@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 
@@ -32,20 +31,26 @@ type input struct {
 	path string // in the input root
 	src  string // a source file's absolute path
 	from *node  // or the action that makes it
+	dir  bool   // from makes a directory there: every file in it
 }
 
 // A node is one action: a target with a cmd.
 type node struct {
-	t     *build.Target
-	dir   string   // the working directory, in the input root
-	in    []input  // sorted by path
-	srcs  []string // $SRCS, relative to dir
-	outs  []string // $OUTS, relative to dir
-	waits []*node  // the actions making its inputs
+	t    *build.Target
+	dir  string   // the working directory, in the input root
+	in   []input  // sorted by path
+	srcs []string // $SRCS, relative to dir
+	outs []string // $OUTS, relative to dir
+	// outDirs are $OUT_DIRS, relative to dir.
+	outDirs []string
+	// platform is the os_arch the action runs on.
+	platform string
+	waits    []*node // the actions making its inputs
 
 	done   chan struct{}
 	ok     bool
 	result map[string]reapi.OutputFile // by input root path
+	dirs   map[string][]File           // its out_dirs' files, by input root path
 }
 
 // planner turns targets into actions.
@@ -81,7 +86,7 @@ func (p *planner) provided(l label.Label, kind build.RefKind) ([]input, error) {
 	}
 	t := p.g.Target(l)
 	var out []input
-	if len(t.Outs) > 0 {
+	if t.Makes() {
 		n, err := p.node(t)
 		if err != nil {
 			return nil, err
@@ -89,8 +94,11 @@ func (p *planner) provided(l label.Label, kind build.RefKind) ([]input, error) {
 		for _, o := range t.Outs {
 			out = append(out, input{path: RootPath(l.Repo, o), from: n})
 		}
+		for _, o := range t.OutDirs {
+			out = append(out, input{path: RootPath(l.Repo, o), from: n, dir: true})
+		}
 	}
-	if len(t.Outs) == 0 || kind == build.Dep {
+	if !t.Makes() || kind == build.Dep {
 		own, err := p.sources(t)
 		if err != nil {
 			return nil, err
@@ -141,7 +149,7 @@ func (p *planner) node(t *build.Target) (*node, error) {
 	if t.Cmd == "" {
 		return nil, fmt.Errorf("%s has outs but no cmd to make them", t.Label)
 	}
-	n := &node{t: t, dir: RootPath(t.Label.Repo, t.Label.Pkg), done: make(chan struct{})}
+	n := &node{t: t, dir: RootPath(t.Label.Repo, t.Label.Pkg), platform: build.OSArch(t.Platform), done: make(chan struct{})}
 	files, err := p.sources(t)
 	if err != nil {
 		return nil, err
@@ -174,6 +182,9 @@ func (p *planner) node(t *build.Target) (*node, error) {
 	}
 	for _, o := range t.Outs {
 		n.outs = append(n.outs, rel(n.dir, RootPath(t.Label.Repo, o)))
+	}
+	for _, o := range t.OutDirs {
+		n.outDirs = append(n.outDirs, rel(n.dir, RootPath(t.Label.Repo, o)))
 	}
 	waited := map[*node]bool{}
 	for _, in := range n.in {
@@ -217,17 +228,32 @@ func rel(dir, target string) string {
 
 // command returns the Command n runs: sh -c cmd in its package's
 // directory, with SystemPath, its toolchains' env, the target's env,
-// $SRCS, $OUTS and $OUT (with one out). Its platform is the OS, the
-// architecture and each toolchain's key. All of it is the cache key.
-func (n *node) command(tools *fetch.Tools) *reapi.Command {
+// $SRCS, $OUTS and $OUT (with one out), $OUT_DIRS and $OUT_DIR. Its
+// platform is the OS and the architecture, the target's own properties,
+// each toolchain's key and their order, and whether it gets the
+// network. All of it is the cache key.
+func (n *node) command(tools *fetch.Tools) (*reapi.Command, error) {
 	env := map[string]string{"PATH": SystemPath}
-	plat := map[string]string{"OSFamily": osFamily(runtime.GOOS), "ISA": isa(runtime.GOARCH)}
+	goos, goarch, _ := strings.Cut(n.platform, "_")
+	plat := map[string]string{"OSFamily": build.OSFamily(goos), "ISA": build.ISA(goarch)}
+	for k, v := range n.t.Platform {
+		plat[k] = v
+	}
 	for _, name := range n.t.Toolchains {
-		tc := tools.Toolchains[name]
+		tc := tools.Get(name, n.platform)
+		if tc == nil {
+			return nil, fmt.Errorf("toolchain %q isn't fetched for %s", name, n.platform)
+		}
 		for k, v := range tc.Env {
 			env[k] = v
 		}
-		plat["toolchain:"+name] = tc.Key
+		plat[ToolchainProperty+name] = tc.Key
+	}
+	if len(n.t.Toolchains) > 0 {
+		plat[ToolchainsProperty] = strings.Join(n.t.Toolchains, ",")
+	}
+	if hasTag(n.t, NetworkTag) {
+		plat[NetworkProperty] = "true"
 	}
 	for k, v := range n.t.Env {
 		env[k] = v
@@ -237,6 +263,12 @@ func (n *node) command(tools *fetch.Tools) *reapi.Command {
 	if len(n.outs) == 1 {
 		env["OUT"] = n.outs[0]
 	}
+	if len(n.outDirs) > 0 {
+		env["OUT_DIRS"] = strings.Join(n.outDirs, " ")
+	}
+	if len(n.outDirs) == 1 {
+		env["OUT_DIR"] = n.outDirs[0]
+	}
 	names := make([]string, 0, len(env))
 	for k := range env {
 		names = append(names, k)
@@ -245,7 +277,7 @@ func (n *node) command(tools *fetch.Tools) *reapi.Command {
 	c := &reapi.Command{
 		Arguments:        []string{"/bin/sh", "-c", n.t.Cmd},
 		WorkingDirectory: n.dir,
-		OutputPaths:      append([]string(nil), n.outs...),
+		OutputPaths:      append(append([]string(nil), n.outs...), n.outDirs...),
 	}
 	for _, k := range names {
 		c.Env = append(c.Env, reapi.EnvVar{Name: k, Value: env[k]})
@@ -255,28 +287,5 @@ func (n *node) command(tools *fetch.Tools) *reapi.Command {
 	}
 	sort.Slice(c.Platform, func(i, j int) bool { return c.Platform[i].Name < c.Platform[j].Name })
 	sort.Strings(c.OutputPaths)
-	return c
-}
-
-// osFamily and isa name the platform as the Remote Execution API's
-// lexicon does.
-func osFamily(goos string) string {
-	if goos == "darwin" {
-		return "macos"
-	}
-	return goos
-}
-
-func isa(goarch string) string {
-	switch goarch {
-	case "amd64":
-		return "x86-64"
-	case "386":
-		return "x86-32"
-	case "arm64":
-		return "arm-a64"
-	case "arm":
-		return "arm-a32"
-	}
-	return goarch
+	return c, nil
 }

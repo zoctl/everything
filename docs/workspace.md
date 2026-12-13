@@ -61,9 +61,10 @@ rule "go_test" {
 `repo` and `toolchain` blocks only count in the workspace root. Each
 repo's own `everything.hcl` holds its rules, ignores and `infer`, so a repo
 reads the same whether it's the workspace or a dependency of one. A
-`rule` declares a kind of target: its `cmd`, `outs`, `tools`,
-`toolchains`, `env` and `tags` are defaults a target can override, and
-`env` merges, the target's keys winning.
+`rule` declares a kind of target: its `cmd`, `outs`, `out_dirs`,
+`tools`, `toolchains`, `env`, `tags` and `platform` are defaults a
+target can override, and `env` and `platform` merge, the target's keys
+winning.
 
 `required_version` is the versions of everything that load the repo,
 constraints split by commas: `0.5.1` (or `= 0.5.1`), `!=`, `>`, `>=`,

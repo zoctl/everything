@@ -1,6 +1,7 @@
 // Package gc keeps the cache under a size limit. Everything in it is
 // an entry with a size and a last use: a blob in cas/, an action result
-// in ac/, an unpacked toolchain in toolchains/, a toolchain's caches in
+// in ac/, an unpacked toolchain in toolchains/, its archive in
+// archives/, a git repo's tree in repos/, a toolchain's caches in
 // caches/, the Go module cache gomod/ as a whole, a workspace's scan in
 // scan/. Using an entry sets its mtime (Touch), and Run removes what
 // hasn't been used in MaxAge, then the least recently used until the
@@ -175,7 +176,7 @@ func Entries(dir string) ([]Entry, error) {
 		}
 	}
 	// One level.
-	for _, top := range []string{"toolchains", "caches", "scan", "tmp", "sandbox"} {
+	for _, top := range []string{"toolchains", "archives", "repos", "caches", "scan", "tmp", "sandbox"} {
 		items, _ := os.ReadDir(filepath.Join(dir, top))
 		for _, it := range items {
 			if fi, err := it.Info(); err == nil {

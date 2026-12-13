@@ -66,3 +66,58 @@ func TestActionResultRoundTrip(t *testing.T) {
 		t.Error("truncated message decoded")
 	}
 }
+
+func TestDecode(t *testing.T) {
+	d := DigestOf([]byte("x"))
+	dir := &Directory{
+		Files:       []FileNode{{Name: "a", Digest: d}, {Name: "b", Digest: d, Executable: true}},
+		Directories: []DirectoryNode{{Name: "sub", Digest: d}},
+	}
+	gotDir, err := UnmarshalDirectory(dir.Marshal())
+	if err != nil || !reflect.DeepEqual(gotDir, dir) {
+		t.Errorf("directory = %+v, %v; want %+v", gotDir, err, dir)
+	}
+	cmd := &Command{
+		Arguments:        []string{"/bin/sh", "-c", "x"},
+		Env:              []EnvVar{{Name: "A", Value: "1"}, {Name: "B", Value: ""}},
+		Platform:         Platform{{Name: "ISA", Value: "arm-a64"}, {Name: "OSFamily", Value: "linux"}},
+		WorkingDirectory: "pkg",
+		OutputPaths:      []string{"a", "b"},
+	}
+	gotCmd, err := UnmarshalCommand(cmd.Marshal())
+	if err != nil || !reflect.DeepEqual(gotCmd, cmd) {
+		t.Errorf("command = %+v, %v; want %+v", gotCmd, err, cmd)
+	}
+	act := &Action{CommandDigest: d, InputRootDigest: d, Timeout: 90*time.Second + 5, DoNotCache: true, Platform: cmd.Platform}
+	gotAct, err := UnmarshalAction(act.Marshal())
+	if err != nil || !reflect.DeepEqual(gotAct, act) {
+		t.Errorf("action = %+v, %v; want %+v", gotAct, err, act)
+	}
+}
+
+func TestTree(t *testing.T) {
+	x, y := DigestOf([]byte("x")), DigestOf([]byte("y"))
+	deep := &Directory{Files: []FileNode{{Name: "y", Digest: y, Executable: true}}}
+	sub := &Directory{Directories: []DirectoryNode{{Name: "deep", Digest: DigestOf(deep.Marshal())}}}
+	tree := &Tree{
+		Root: &Directory{
+			Files:       []FileNode{{Name: "x", Digest: x}},
+			Directories: []DirectoryNode{{Name: "sub", Digest: DigestOf(sub.Marshal())}, {Name: "gone", Digest: x}},
+		},
+		Children: []*Directory{sub, deep},
+	}
+	got, err := UnmarshalTree(tree.Marshal())
+	if err != nil || !reflect.DeepEqual(got, tree) {
+		t.Fatalf("tree = %+v, %v", got, err)
+	}
+	files := map[string]bool{}
+	got.Files(func(p string, n FileNode) { files[p] = n.Executable })
+	if want := map[string]bool{"x": false, "sub/deep/y": true}; !reflect.DeepEqual(files, want) {
+		t.Errorf("files = %v, want %v", files, want)
+	}
+	r := &ActionResult{OutputDirectories: []OutputDirectory{{Path: "d", Tree: x}}}
+	back, err := UnmarshalActionResult(r.Marshal())
+	if err != nil || !reflect.DeepEqual(back, r) {
+		t.Errorf("result = %+v, %v", back, err)
+	}
+}
