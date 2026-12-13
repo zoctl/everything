@@ -44,6 +44,8 @@ Commands:
   gc        trim the cache to its size and age limits
   init      write an everything.hcl for a repo, with the toolchains it needs
   lock      pick the toolchains' versions and sums into everything.hcl.lock
+  serve     serve a remote cache, and run actions on the workers that join it
+  worker    run actions for a server
   version   print the version
 
 Patterns:
@@ -58,6 +60,10 @@ Environment:
   EVERYTHING_CACHE_SIZE  its size limit, like 10G (the default) or off
   EVERYTHING_CACHE_AGE   how long an entry in it stays unused, like 30d
                          (the default) or off
+  EVERYTHING_REMOTE_CACHE  a remote cache, grpc://host:port or grpcs://
+  EVERYTHING_REMOTE_EXEC   a server to run the actions on too
+  EVERYTHING_REMOTE_TOKEN  the token it wants (or _TOKEN_FILE, a file's)
+  EVERYTHING_REMOTE_CA     a file of certificates to trust for grpcs
 
 Flags:
   -w dir   the workspace (default $EVERYTHING_WORKSPACE, else the nearest
@@ -145,6 +151,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return a.fmt(rest)
 	case "repo":
 		return a.repo(rest)
+	case "serve":
+		return a.serve(rest)
+	case "worker":
+		return a.worker(rest)
 	case "version":
 		fmt.Fprintln(stdout, "everything", version)
 		return 0

@@ -65,9 +65,15 @@ rule "go_test" {
   test = true
   cmd  = "go test ."
 }
+
+remote {
+  cache = "grpcs://cache.example.com:443"   # results shared with others
+}
 ```
 
-`repo` and `toolchain` blocks only count in the workspace root. Each
+`repo`, `toolchain` and `remote` blocks only count in the workspace
+root; `remote` names the server builds share results with or run on
+([remote.md](remote.md)). Each
 repo's own `everything.hcl` holds its rules, ignores, `infer` and `gen`
 block ([go.md](go.md)), so a repo
 reads the same whether it's the workspace or a dependency of one. A

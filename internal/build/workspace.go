@@ -81,6 +81,8 @@ type Workspace struct {
 	Repos      []*Repo   // Repos[0] is the main repo, named ""
 	Targets    []*Target // sorted by label
 	Toolchains map[string]*Toolchain
+	// Remote is the workspace's remote block, nil without one.
+	Remote *Remote
 	// Warnings are what's odd about the code targets were inferred
 	// from, like a directory with two Go packages, which loading leaves
 	// out.
@@ -115,6 +117,21 @@ type Repo struct {
 	// Git is where a repo fetched from git comes from, nil for one
 	// that's a directory.
 	Git *GitRepo
+}
+
+// A Remote is the workspace's remote block: the Remote Execution API
+// server its builds use.
+type Remote struct {
+	Cache string // the server whose cache builds read and add to
+	Exec  string // the server that runs the actions, and caches them
+	// NoUpload is upload = false: what runs here isn't added to the
+	// cache.
+	NoUpload bool
+	// CA and TokenFile are files, absolute: certificates to trust for
+	// the server, and the token to bring it.
+	CA        string
+	TokenFile string
+	Range     hcl.Range
 }
 
 // Lang reports whether targets are worked out for a language in r.
@@ -426,6 +443,18 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			}
 		case "gen":
 			diags = append(diags, readGenBlock(b, ctx, r)...)
+		case "remote":
+			// A repo's own is for its use as a workspace.
+			if !root {
+				continue
+			}
+			if w.Remote != nil {
+				diags = append(diags, errorAt(b.DefRange(), "Duplicate remote block", "The remote block is already at %s.", where(w.Remote.Range)))
+				continue
+			}
+			rem, ds := readRemoteBlock(b, ctx, r.Dir)
+			diags = append(diags, ds...)
+			w.Remote = rem
 		case "rule":
 			rule, ds := w.readRule(b, ctx, r)
 			diags = append(diags, ds...)
@@ -438,7 +467,7 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			}
 			r.Rules[rule.Kind] = rule
 		default:
-			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo, rule, toolchain and gen blocks, not %s.", ConfigFile, b.Type))
+			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo, rule, toolchain, gen and remote blocks, not %s.", ConfigFile, b.Type))
 		}
 	}
 	return decls, diags
@@ -470,6 +499,61 @@ func readGenBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) hcl.Diagnos
 		r.Off[a.Name] = !on
 	}
 	return diags
+}
+
+// readRemoteBlock reads remote { cache = "grpcs://..." }: the server
+// builds use, unless a flag or the environment names another.
+func readRemoteBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, dir string) (*Remote, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+	if len(b.Labels) != 0 {
+		return nil, append(diags, errorAt(b.DefRange(), "Invalid remote block", "A remote block has no label: remote { cache = \"grpcs://host:port\" }."))
+	}
+	for _, nb := range b.Body.Blocks {
+		diags = append(diags, unsupportedBlock(nb, "A remote block"))
+	}
+	rem := &Remote{Range: b.DefRange()}
+	file := func(s string) string {
+		switch {
+		case s == "" || filepath.IsAbs(s):
+			return s
+		case strings.HasPrefix(s, "~/"):
+			if home, err := os.UserHomeDir(); err == nil {
+				return filepath.Join(home, s[2:])
+			}
+		}
+		return filepath.Join(dir, filepath.FromSlash(s))
+	}
+	for _, a := range sortedAttrs(b.Body) {
+		var ds hcl.Diagnostics
+		switch a.Name {
+		case "cache":
+			rem.Cache, ds = evalString(a, ctx)
+		case "exec":
+			rem.Exec, ds = evalString(a, ctx)
+		case "ca":
+			rem.CA, ds = evalString(a, ctx)
+			rem.CA = file(rem.CA)
+		case "token_file":
+			rem.TokenFile, ds = evalString(a, ctx)
+			rem.TokenFile = file(rem.TokenFile)
+		case "upload":
+			var on bool
+			on, ds = evalBool(a, ctx)
+			rem.NoUpload = !on && !ds.HasErrors()
+		default:
+			ds = hcl.Diagnostics{errorAt(a.NameRange, "Unsupported argument", "A remote block takes cache, exec, upload, ca and token_file, not %s.", a.Name)}
+		}
+		diags = append(diags, ds...)
+	}
+	for _, u := range []struct{ name, url string }{{"cache", rem.Cache}, {"exec", rem.Exec}} {
+		if u.url != "" && !strings.HasPrefix(u.url, "grpc://") && !strings.HasPrefix(u.url, "grpcs://") {
+			diags = append(diags, errorAt(b.DefRange(), "Invalid remote block", "%s is %q, which isn't grpc://host:port or grpcs://host:port.", u.name, u.url))
+		}
+	}
+	if rem.Cache != "" && rem.Exec != "" && rem.Cache != rem.Exec {
+		diags = append(diags, errorAt(b.DefRange(), "Invalid remote block", "cache and exec name two servers; the one that runs the actions is the cache too, so exec alone will do."))
+	}
+	return rem, diags
 }
 
 func readRepoBlock(b *hclsyntax.Block, ctx *hcl.EvalContext) (repoDecl, hcl.Diagnostics) {

@@ -5,12 +5,15 @@ make build    # bin/everything
 make install  # ~/.local/bin/everything, or BINDIR=...
 make check    # gofmt, vet, race tests, cross builds, the examples
 make dist     # dist/everything-<os>-<arch> and checksums.txt
+make interop  # the remote side against grpc-go and the API's stubs
 ```
 
 A `v*` tag pushed to GitHub runs `make check`, then publishes `make
 dist` as a release. Published tags never move.
 
-Go, with `github.com/hashicorp/hcl/v2` for the build files.
+Go, with `github.com/hashicorp/hcl/v2` for the build files. The remote
+side is gRPC and protobuf written by hand on `net/http`, with no module
+for either.
 
 ## Where the code is
 
@@ -28,7 +31,22 @@ internal/cas       the local cache's blobs and action results
 internal/gc        trimming the cache
 internal/sandbox   sandbox-exec on macOS, namespaces on Linux
 internal/reapi     the Remote Execution API's messages and digests
+internal/rpc       gRPC over net/http: framing, status, tokens, TLS
+internal/remote    the client of a remote server
+internal/server    serve: the store, the action cache, the queue of actions
+internal/worker    worker: runs the actions a server hands out
+interop            its own module: the check against grpc-go
 ```
+
+The server tests start a server, a client and a worker in one process,
+and skip where the sandbox or a listening socket isn't allowed.
+`EVERYTHING_REQUIRE_SANDBOX=1 make check` fails instead of skipping.
+`make interop` checks the wire against grpc-go and the stubs generated
+from the API's `.proto` files: their client against `serve` with a
+worker, `build` against their server, and both over TLS. `interop/` is a
+module of its own, so neither becomes a dependency, and it isn't part of
+`make check`: run it after a change to `internal/rpc`, `internal/reapi`
+or what the server and the client say to each other.
 
 Build files are data: a new function goes in `internal/build/eval.go`'s
 `funcs` and in [build-files.md](build-files.md).

@@ -38,3 +38,7 @@ means the toolchains an upgrade left behind go after a month.
 `.everything/out` keep their blob's space until `clean` removes them.
 The module cache goes whole, since what was downloaded for a `go.sum`
 is all there or not at all.
+
+A remote cache shares results between machines
+([remote.md](remote.md)). Its server and workers keep directories of
+their own, laid out and trimmed like this one.

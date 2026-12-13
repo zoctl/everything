@@ -10,12 +10,14 @@ everything gen     [-check] [dirs]
 everything fmt     [-check] [paths]
 everything repo    [add name path|url [-rev r]]
 everything fetch   patterns
-everything build   [-j n] [-k] [-sandbox=false] patterns
-everything test    [-j n] [-k] [-sandbox=false] patterns
+everything build   [-j n] [-k] [-sandbox=false] [-remote-cache url] [-remote-exec url] patterns
+everything test    [-j n] [-k] [-sandbox=false] [-remote-cache url] [-remote-exec url] patterns
 everything clean   [-cache]
 everything gc      [-size n] [-age d] [-n] [-v]
 everything init    [dir]
 everything lock    [-upgrade]
+everything serve   [-listen addr] [-dir dir] [-token-file file] [-tls-cert file -tls-key file]
+everything worker  [-j n] [-platform k=v,...] [-token-file file] [-ca file] grpc://host:port
 ```
 
 `deps` lists what the targets need, directly or not; `rdeps` what needs
@@ -34,7 +36,9 @@ prints the ones it changes; `-check` changes nothing and exits 1 if any
 would. `repo` lists the workspace's repos and `repo add` adds one
 ([workspace.md](workspace.md)). `build`, `test` and `clean`
 are in [actions.md](actions.md), `gen` in [go.md](go.md), `gc` in
-[cache.md](cache.md). Patterns are in [workspace.md](workspace.md).
+[cache.md](cache.md). `serve` is a remote cache and hands actions to the
+machines running `worker`; both, and the `-remote` flags, are in
+[remote.md](remote.md). Patterns are in [workspace.md](workspace.md).
 
 Every command loads the whole workspace first, and stops on any error:
 an unknown kind, a missing file, a dangling label or a cycle, each

@@ -60,7 +60,7 @@ genrule "site" {
 Remote Execution API platform properties. `OSFamily` (`linux`, `macos`,
 ...) and `ISA` (`x86-64`, `arm-a64`, ...) default to this machine's, so
 a target only names them to run somewhere else; any other property is
-kept for a remote worker to match. A
+kept for a remote worker to match ([remote.md](remote.md)). A
 `rule` block's `platform` is merged with the target's, the target's
 properties winning.
 

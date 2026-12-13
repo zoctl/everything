@@ -261,7 +261,15 @@ func TestErrors(t *testing.T) {
 		{"reserved name", map[string]string{"BUILD.hcl": `group "all" {}`}, []string{"kept for patterns"}},
 		{"missing repo", map[string]string{"everything.hcl": `repo "x" { path = "nope" }`}, []string{"Missing repo", `repo "x"`}},
 		{"rule shadows builtin", map[string]string{"everything.hcl": `rule "genrule" {}`}, []string{"is a built-in kind"}},
-		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule, toolchain and gen blocks"}},
+		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule, toolchain, gen and remote blocks"}},
+		{"remote with a label", map[string]string{"everything.hcl": `remote "x" {}`}, []string{"A remote block has no label"}},
+		{"remote with an http url", map[string]string{"everything.hcl": `remote { cache = "https://example.com" }`}, []string{"isn't grpc://host:port or grpcs://host:port"}},
+		{"remote with two servers", map[string]string{"everything.hcl": `remote {
+  cache = "grpc://a:1"
+  exec  = "grpc://b:1"
+}`}, []string{"cache and exec name two servers"}},
+		{"remote with an unknown argument", map[string]string{"everything.hcl": `remote { token = "x" }`}, []string{"A remote block takes cache, exec, upload, ca and token_file, not token"}},
+		{"two remote blocks", map[string]string{"everything.hcl": "remote {}\nremote {}\n"}, []string{"Duplicate remote block"}},
 		{"constraint on another toolchain", map[string]string{"everything.hcl": `toolchain "node" {
   version = "~> 22.0"
   url     = "https://example.com/node.tar.gz"
@@ -314,5 +322,34 @@ func TestFind(t *testing.T) {
 	}
 	if _, err := Find(t.TempDir()); err == nil {
 		t.Error("Find with no everything.hcl above succeeded")
+	}
+}
+
+func TestRemoteBlock(t *testing.T) {
+	dir := writeTree(t, map[string]string{
+		"everything.hcl": `remote {
+  exec       = "grpcs://build.example.com:8980/main"
+  upload     = false
+  ca         = "certs/ca.pem"
+  token_file = "/run/secrets/token"
+}
+repo "lib" {
+  path = "lib"
+}
+`,
+		// A repo's own remote block is for its use as a workspace.
+		"lib/everything.hcl": `remote { cache = "grpc://elsewhere:1" }`,
+	})
+	w := load(t, dir)
+	r := w.Remote
+	if r == nil {
+		t.Fatal("no remote")
+	}
+	if r.Exec != "grpcs://build.example.com:8980/main" || r.Cache != "" || !r.NoUpload ||
+		r.CA != filepath.Join(w.Root, "certs", "ca.pem") || r.TokenFile != "/run/secrets/token" {
+		t.Errorf("remote = %+v", r)
+	}
+	if w := load(t, writeTree(t, map[string]string{"everything.hcl": ""})); w.Remote != nil {
+		t.Errorf("a workspace without a remote block has %+v", w.Remote)
 	}
 }

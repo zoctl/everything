@@ -71,7 +71,9 @@ workspace, laid out like the sandbox, and printed; `.everything` ignores
 itself in Git. An `out_dirs` directory is replaced whole.
 
 An action whose `platform` names another OS or architecture can't run
-here.
+here; a remote worker of that platform can. A remote server shares
+results between machines and runs actions on its workers: `-remote-cache`,
+`-remote-exec` and the `local` tag are in [remote.md](remote.md).
 
 `build` leaves tests alone. `test` runs the ones among the patterns'
 targets and prints `PASS` or `FAIL` for each; a passed test stays

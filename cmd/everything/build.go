@@ -38,6 +38,7 @@ func cacheDir() (string, error) {
 type tally struct {
 	ran, cached, failed, skipped     int
 	passed, tfailed, tskipped, total int
+	remote                           int // ran on the server, or came from its cache
 }
 
 func (a *app) build(args []string, test bool) int {
@@ -55,11 +56,18 @@ its inputs change.`
 Actions run in an OS sandbox (sandbox-exec on macOS, namespaces on
 Linux) without the network, with /usr/bin, /bin and the toolchains they
 name on PATH, and nothing from the environment. Toolchains and Go
-modules are fetched first, as everything fetch does.`
-	fs := a.flags(name, "[-j n] [-k] [-sandbox=false] patterns", help)
+modules are fetched first, as everything fetch does.
+
+With a remote server, from -remote-cache, $EVERYTHING_REMOTE_CACHE or
+the workspace's remote block, results come from its cache and what runs
+here is added to it. With -remote-exec, $EVERYTHING_REMOTE_EXEC or the
+block's exec, the actions run on its workers, all but those tagged
+local. everything serve is such a server.`
+	fs := a.flags(name, "[-j n] [-k] [-sandbox=false] [-remote-cache url] [-remote-exec url] patterns", help)
 	jobs := fs.Int("j", 0, "actions at once (default one per CPU)")
 	keep := fs.Bool("k", false, "keep going after a failed action, running what doesn't need it")
 	box := fs.Bool("sandbox", true, "run actions in the OS sandbox; without it nothing they make is cached")
+	rf := addRemoteFlags(fs)
 	pats, err := parse(fs, args)
 	if err != nil {
 		return flagExit(err)
@@ -96,8 +104,13 @@ modules are fetched first, as everything fetch does.`
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	rs, err := a.remote(ctx, w, rf)
+	if err != nil {
+		return a.fail(err)
+	}
+	defer rs.close()
 	var n tally
-	outs, err := exec.Run(ctx, w, g, roots, exec.Options{
+	opts := exec.Options{
 		Store:     store,
 		Out:       filepath.Join(state, "out"),
 		Jobs:      *jobs,
@@ -106,7 +119,15 @@ modules are fetched first, as everything fetch does.`
 		Fetcher:   a.fetcher(dir),
 		NoSandbox: !*box,
 		Report:    func(ev exec.Event) { a.report(&n, ev) },
-	})
+		Warn: func(format string, args ...any) {
+			fmt.Fprintf(a.stderr, "everything: warning: "+format+"\n", args...)
+		},
+	}
+	if rs != nil {
+		// A nil *remote.Client in the interface wouldn't be nil.
+		opts.Remote, opts.Execute, opts.NoUpload = rs.client, rs.execute, rs.noUpload
+	}
+	outs, err := exec.Run(ctx, w, g, roots, opts)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -187,6 +208,9 @@ first, say before going offline.`)
 // report prints how an action ended: tests on stdout, a build action on
 // stderr when it ran or failed.
 func (a *app) report(n *tally, ev exec.Event) {
+	if ev.Remote && ev.Status != exec.Skipped {
+		n.remote++
+	}
 	if ev.Test {
 		n.total++
 		word := "PASS"
@@ -220,15 +244,21 @@ func (a *app) report(n *tally, ev exec.Event) {
 }
 
 func (a *app) detail(ev exec.Event) string {
+	where := ""
+	if ev.Remote {
+		where = " remote"
+	}
 	switch {
+	case ev.Status == exec.Cached && ev.Remote:
+		return " (remote cache)"
 	case ev.Status == exec.Cached:
 		return " (cached)"
 	case ev.Status == exec.Skipped:
 		return " (not run: what it needs failed)"
 	case ev.Err != nil:
-		return fmt.Sprintf(" %s: %v", ev.Duration.Round(time.Millisecond), ev.Err)
+		return fmt.Sprintf(" %s%s: %v", ev.Duration.Round(time.Millisecond), where, ev.Err)
 	}
-	return " " + ev.Duration.Round(time.Millisecond).String()
+	return " " + ev.Duration.Round(time.Millisecond).String() + where
 }
 
 func (a *app) output(w interface{ Write([]byte) (int, error) }, ev exec.Event) {
@@ -261,6 +291,10 @@ func (n *tally) summary(test bool) string {
 		if n.tskipped > 0 {
 			s += fmt.Sprintf(", %d not run", n.tskipped)
 		}
+	}
+	if n.remote > 0 {
+		// Ran on the server, or came from its cache.
+		s += fmt.Sprintf("; %d remote", n.remote)
 	}
 	return s
 }

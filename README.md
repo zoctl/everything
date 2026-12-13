@@ -8,8 +8,8 @@ or several, each with its own labels.
 
 Go code needs no build files: everything works out its targets from
 `go.mod` and the Go files. Actions run in an OS sandbox with only their
-inputs and declared toolchains. A remote cache and executor over Bazel's
-Remote Execution API come next.
+inputs and declared toolchains. `everything serve` is a cache machines
+share and hands actions to workers, over Bazel's Remote Execution API.
 
 ## Install
 
@@ -49,6 +49,7 @@ root, with the newest Go when there's Go code and its sums in
 | [docs/toolchains.md](docs/toolchains.md) | `toolchain` blocks, Go from go.dev, cgo with a C toolchain, `everything.hcl.lock` |
 | [docs/actions.md](docs/actions.md) | `build` and `test`: what an action sees, the sandbox, keys and outputs |
 | [docs/cache.md](docs/cache.md) | what the cache holds, its limits and `gc` |
+| [docs/remote.md](docs/remote.md) | a cache shared between machines and actions run on workers: `serve`, `worker`, `-remote-cache`, `-remote-exec` |
 | [docs/cli.md](docs/cli.md) | every command and flag |
 | [docs/development.md](docs/development.md) | building, checking and releasing everything, and where the code is |
 

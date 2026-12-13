@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help build install test vet cross dist examples check clean
+.PHONY: help build install test vet cross dist examples interop check clean
 
 BINDIR ?= $(HOME)/.local/bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -17,6 +17,7 @@ help:
 		'  dist      build everything for each of PLATFORMS into dist/, with checksums.txt' \
 		'  examples  load examples/, query them and test examples/go' \
 		'  check     gofmt, vet, test, cross and examples' \
+		'  interop   check the remote side against grpc-go and the generated stubs' \
 		'  clean     remove bin/, build/ and dist/'
 
 build:
@@ -53,6 +54,11 @@ examples: build
 	bin/everything -w examples/go targets -o kind
 	bin/everything -w examples/go deps //cmd/hello
 	EVERYTHING_CACHE=$(CURDIR)/build/.cache bin/everything -w examples/go test //...
+
+# Not in check: it downloads grpc-go and the API's stubs into interop/'s
+# own module, which the rest never sees.
+interop: build
+	sh interop/run.sh
 
 check:
 	@test -z "$$(gofmt -l $$(git ls-files -co --exclude-standard '*.go'))" || { gofmt -l $$(git ls-files -co --exclude-standard '*.go'); echo 'gofmt needed'; exit 1; }

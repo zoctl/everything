@@ -22,3 +22,11 @@ one before anything is made public. Only the latest release is fixed.
   ([docs/toolchains.md](docs/toolchains.md)).
 - The cache is trusted. Whoever can write to it decides what a build
   gets from it ([docs/cache.md](docs/cache.md)).
+- A remote server is trusted the same way, and so is everyone holding
+  its token: they can put any result in its cache and run any command
+  on its workers. Without TLS the token crosses the network in the
+  clear. `serve` without a token on an address other machines reach
+  takes `-open` to start ([docs/remote.md](docs/remote.md)).
+- A workspace's `remote` block is part of its build files: it names the
+  server a build sends its sources, its results and your token to, and
+  a `token_file` there is read and sent. Build only repos you trust.
