@@ -222,6 +222,25 @@ func TestBuild(t *testing.T) {
 	}
 }
 
+// An out that's the same as last time is left as it is, with nothing
+// beside it.
+func TestOutsAgain(t *testing.T) {
+	noSandboxFor(t)
+	dir := fixture(t)
+	for i := 0; i < 2; i++ {
+		if r := build1(t, dir, false, false, "//app:env"); r.err != nil {
+			t.Fatal(r.err)
+		}
+		entries, err := os.ReadDir(filepath.Join(dir, "ws", ".everything", "out", "app"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "env.txt" {
+			t.Errorf("build %d left %v in out/app", i, entries)
+		}
+	}
+}
+
 func TestTest(t *testing.T) {
 	needSandbox(t)
 	dir := fixture(t)

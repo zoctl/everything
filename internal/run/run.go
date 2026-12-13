@@ -659,7 +659,14 @@ func (r *runner) place(f File, dst string) error {
 	if fi, err := os.Lstat(dst); err == nil && fi.IsDir() {
 		removeAll(dst)
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// Renaming a link onto another link to the same file does nothing
+	// and says it worked: the out is as it was last time, and tmp is
+	// still there.
+	os.Remove(tmp)
+	return nil
 }
 
 // placeDir puts an out directory at dst, replacing what's there.
