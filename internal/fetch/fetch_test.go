@@ -72,3 +72,35 @@ func TestUnpackEscapes(t *testing.T) {
 		}
 	}
 }
+
+// The archives in testdata hold one file, tc/bin/tool, packed by
+// Python's tarfile.
+func TestUnpackFormats(t *testing.T) {
+	for _, name := range []string{"tool.tar.xz", "tool.tar.bz2"} {
+		f, err := os.Open(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		if err := unpack(f, dir); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		f.Close()
+		b, err := os.ReadFile(filepath.Join(dir, "tc", "bin", "tool"))
+		if err != nil || string(b) != "#!/bin/sh\necho tool\n" {
+			t.Errorf("%s: tool = %q, %v", name, b, err)
+		}
+	}
+	zst := filepath.Join(t.TempDir(), "a.tar.zst")
+	if err := os.WriteFile(zst, []byte("\x28\xb5\x2f\xfd and the rest"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(zst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unpack(f, t.TempDir()); err == nil || !strings.Contains(err.Error(), "zstd") {
+		t.Errorf("zstd: %v", err)
+	}
+}

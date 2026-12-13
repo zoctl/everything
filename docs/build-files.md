@@ -26,7 +26,8 @@ test "server_test" {
 Each block is a target: its kind, then its name. The built-in kinds are
 `genrule` (needs `cmd`, and `outs` or `out_dirs`), `test` (needs `cmd`), `group`
 (only `srcs`, `deps` and `tags`), and `go_module`, `go_library`,
-`go_binary` and `go_test`, which are usually inferred ([go.md](go.md)).
+`go_binary`, `go_test` and `proto_library`, which are usually inferred
+([go.md](go.md)).
 A `rule` block in `everything.hcl` ([workspace.md](workspace.md)) can
 give the Go kinds defaults; every other kind comes from one.
 

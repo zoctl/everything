@@ -19,7 +19,10 @@ Each directory of Go files gets a `go_library` (a `go_binary` for
 `//greet` means `//greet:greet`, and a `go_test` for its `_test.go`
 files. `srcs` are the Go files and the files beside them that `go
 build` compiles (`.s`, `.c`, `.h`, ...), plus what `//go:embed` takes,
-even from below another package. A test also gets its `testdata/` and
+even from below another package, and the `.go` files a target in the
+package's `BUILD.hcl` has in its `outs`, there yet or not: a genrule
+that writes `api.pb.go` puts it in the package. What a made file
+imports can't be read, so its `deps` go in the `BUILD.hcl` too. A test also gets its `testdata/` and
 the files its `_test.go` files name in a string, as in
 `os.ReadFile("run.sh")` or `"fixtures/in.json"`, when they're in its
 package: `go test` runs it in the package's directory.
@@ -47,6 +50,9 @@ go_test "agent_test" {
 }
 ```
 
+A package with `import "C"` gets the `cc` toolchain beside `go` when
+the workspace declares one ([toolchains.md](toolchains.md)).
+
 What inference can't make sense of, like a directory with two packages,
 it leaves out and prints as a warning, on every command.
 
@@ -60,6 +66,32 @@ everything, and isn't in code review. `required_version` pins the
 second. `infer = false` in a repo's `everything.hcl` turns inference off
 there, and its targets are only those in its `BUILD.hcl` files.
 
+## Proto
+
+Each directory with `.proto` files gets a `proto_library` named after
+it with `_proto` on the end (`//api/v1:v1_proto`, `proto` at the
+repo's root): its `srcs` are the files, its `deps` the `proto_library`
+of every file they import that's in the workspace. An import is looked
+for from the repo's root, the way `protoc -I .` reads it, then beside
+the file, then from the other repos' roots; one found nowhere, like
+`google/protobuf/any.proto`, is `protoc`'s own. A `proto_library` runs
+nothing: a target with it in `deps` or `srcs` gets the files, its
+imports included. A `rule "proto_library"` can give it a `cmd`.
+
+## Turning a language off
+
+```hcl
+gen {
+  proto = false
+}
+```
+
+A `gen` block in a repo's `everything.hcl` turns inference off for a
+language, `go` or `proto`, in that repo. `everything gen` then leaves
+that language's targets alone too, so the ones in `BUILD.hcl` files are
+the repo's to keep. `infer = false` turns off loading them all, and
+leaves `gen` to write them.
+
 ## Writing them down
 
 A repo that infers needs none of this: its Go targets are worked out
@@ -69,13 +101,26 @@ the ones written by hand, and `gen` leaves it alone and says so.
 `everything gen` is for a repo that wants its targets in the tree, to
 review them or for Bazel to read: with `infer = false` in its
 `everything.hcl`, it writes what inference would find into `BUILD.hcl`
-files. Comments and every other target stay. gen owns the Go
+files. Comments and every other target stay. gen owns the Go and proto
 targets' `srcs` and `deps`: running it again updates them, adds what's
-new and drops Go targets whose packages are gone, and a `BUILD.hcl`
+new and drops targets whose packages are gone, and a `BUILD.hcl`
 left empty goes too. A `# keep` comment above a target, or beside its
-`srcs` or `deps`, keeps gen's hands off it, and a Go target with more
-than `srcs` and `deps` (an `env`, say) is never removed: gen says so
-instead. Like a load, gen prints what's odd about the Go code.
+`srcs` or `deps`, keeps gen's hands off it, and one on a line of
+either list keeps that element whatever gen finds:
+
+```hcl
+go_library "api" {
+  srcs = ["api.go"]
+  deps = [
+    ":go_mod",
+    "//third_party/schema", # keep
+  ]
+}
+```
+
+A target with more than `srcs` and `deps` (an `env`, say) is never
+removed: gen says so instead. A cgo target is written with its
+`toolchains`. Like a load, gen prints what's odd about the Go code.
 
 ```
 everything gen               # the whole workspace

@@ -37,12 +37,25 @@ const (
 	KindGoLibrary = "go_library" // a package
 	KindGoBinary  = "go_binary"  // a main package
 	KindGoTest    = "go_test"    // a package's tests
+
+	// A directory's .proto files, inferred too. It runs nothing unless
+	// a rule block gives it a cmd: what uses it gets the files.
+	KindProtoLibrary = "proto_library"
 )
 
 var builtinKinds = map[string]bool{
 	KindGenrule: true, KindTest: true, KindGroup: true,
 	KindGoModule: true, KindGoLibrary: true, KindGoBinary: true, KindGoTest: true,
+	KindProtoLibrary: true,
 }
+
+// Languages are what targets are inferred for, each of which a repo's
+// gen block can turn off.
+var Languages = []string{"go", "proto"}
+
+// CToolchain is the toolchain whose presence beside go on a target
+// turns cgo on.
+const CToolchain = "cc"
 
 // goDefaults are the Go kinds' built-in defaults, for what neither the
 // target nor a rule block sets. A go_binary's outs default to its name.
@@ -75,6 +88,9 @@ type Workspace struct {
 
 	parser *hclparse.Parser
 	dirs   map[*Repo][]string
+	// protos are each repo's .proto files by directory, found on the
+	// walk for dirs.
+	protos map[*Repo]map[string][]string
 	// repoLocks are the lock's repo entries by name, and lockStale says
 	// loading resolved a commit the lock doesn't have.
 	repoLocks map[string]GitRepo
@@ -89,7 +105,10 @@ type Repo struct {
 	Ignore []string // directories to skip, slash paths from Dir
 	// Infer is false when the repo's everything.hcl says infer = false:
 	// its targets are only the ones in its BUILD.hcl files.
-	Infer    bool
+	Infer bool
+	// Off are the languages the repo's gen block turns off: no targets
+	// are inferred for them, and gen leaves theirs alone.
+	Off      map[string]bool
 	Rules    map[string]*Rule
 	Packages []string // sorted
 	Range    hcl.Range
@@ -97,6 +116,9 @@ type Repo struct {
 	// that's a directory.
 	Git *GitRepo
 }
+
+// Lang reports whether targets are worked out for a language in r.
+func (r *Repo) Lang(name string) bool { return !r.Off[name] }
 
 // A GitRepo is a repo block's git source: a URL, the rev it names (a
 // tag, a branch or a commit, the default branch without one), and what
@@ -186,6 +208,9 @@ type Inferred struct {
 	Srcs  []string // files, relative to the package
 	Globs []string // glob patterns added to Srcs
 	Deps  []string // labels, relative to the package
+	// Cgo says the target compiles C through cgo, so it takes the cc
+	// toolchain as well as its kind's.
+	Cgo bool
 }
 
 // An Inference is what an Inferrer works out for each repo: targets by
@@ -251,7 +276,7 @@ func (w *Workspace) infers() bool {
 // LoadConfig reads the workspace's everything.hcl files and finds its
 // repos, but none of their BUILD.hcl.
 func LoadConfig(root string) (*Workspace, hcl.Diagnostics) {
-	w := &Workspace{parser: hclparse.NewParser(), Toolchains: map[string]*Toolchain{}, dirs: map[*Repo][]string{}}
+	w := &Workspace{parser: hclparse.NewParser(), Toolchains: map[string]*Toolchain{}, dirs: map[*Repo][]string{}, protos: map[*Repo]map[string][]string{}}
 	abs, err := realDir(root)
 	if err != nil {
 		return w, hcl.Diagnostics{errorf("No workspace", "%v", err)}
@@ -399,6 +424,8 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			if !ds.HasErrors() {
 				decls = append(decls, d)
 			}
+		case "gen":
+			diags = append(diags, readGenBlock(b, ctx, r)...)
 		case "rule":
 			rule, ds := w.readRule(b, ctx, r)
 			diags = append(diags, ds...)
@@ -411,10 +438,38 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			}
 			r.Rules[rule.Kind] = rule
 		default:
-			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo, rule and toolchain blocks, not %s.", ConfigFile, b.Type))
+			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo, rule, toolchain and gen blocks, not %s.", ConfigFile, b.Type))
 		}
 	}
 	return decls, diags
+}
+
+// readGenBlock reads gen { go = false }: the languages a repo has no
+// targets worked out for.
+func readGenBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	if len(b.Labels) != 0 {
+		return append(diags, errorAt(b.DefRange(), "Invalid gen block", "A gen block has no label: gen { go = false }."))
+	}
+	for _, nb := range b.Body.Blocks {
+		diags = append(diags, unsupportedBlock(nb, "A gen block"))
+	}
+	for _, a := range sortedAttrs(b.Body) {
+		if !slices.Contains(Languages, a.Name) {
+			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A gen block turns languages on and off, and %s isn't one: it's %s.", a.Name, strings.Join(Languages, " or ")))
+			continue
+		}
+		on, ds := evalBool(a, ctx)
+		diags = append(diags, ds...)
+		if ds.HasErrors() {
+			continue
+		}
+		if r.Off == nil {
+			r.Off = map[string]bool{}
+		}
+		r.Off[a.Name] = !on
+	}
+	return diags
 }
 
 func readRepoBlock(b *hclsyntax.Block, ctx *hcl.EvalContext) (repoDecl, hcl.Diagnostics) {

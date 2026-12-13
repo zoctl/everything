@@ -1,9 +1,10 @@
 // Package gen works out targets from the source tree, the way Gazelle
 // does for Bazel: a go_module per go.mod, a go_library or go_binary per
-// Go package and a go_test for its tests, with deps from the imports.
-// Imports of packages in any of the workspace's repos turn into labels;
-// the rest come through the module's go.mod. Infer hands them to the
-// loader; Run writes them into BUILD.hcl files.
+// Go package and a go_test for its tests, with deps from the imports,
+// and a proto_library per directory of .proto files. Imports of
+// packages in any of the workspace's repos turn into labels; the rest
+// come through the module's go.mod. Infer hands them to the loader; Run
+// writes them into BUILD.hcl files.
 package gen
 
 import (
@@ -20,13 +21,26 @@ import (
 	"github.com/zoctl/everything/internal/label"
 )
 
-// Kinds are the kinds gen owns: it adds, updates and removes targets of
-// these kinds, and leaves every other target alone.
-var Kinds = map[string]bool{
-	build.KindGoModule:  true,
-	build.KindGoLibrary: true,
-	build.KindGoBinary:  true,
-	build.KindGoTest:    true,
+// Kinds are the kinds gen owns, by language: it adds, updates and
+// removes targets of these kinds, and leaves every other target alone.
+var Kinds = map[string]string{
+	build.KindGoModule:     "go",
+	build.KindGoLibrary:    "go",
+	build.KindGoBinary:     "go",
+	build.KindGoTest:       "go",
+	build.KindProtoLibrary: "proto",
+}
+
+// owned are the kinds gen owns in r: those of the languages its gen
+// block leaves on.
+func owned(r *build.Repo) map[string]bool {
+	out := map[string]bool{}
+	for kind, lang := range Kinds {
+		if r.Lang(lang) {
+			out[kind] = true
+		}
+	}
+	return out
 }
 
 // A Rule is a target gen wants in a package.
@@ -94,7 +108,11 @@ func infer(w *build.Workspace, c *scanCache) (*build.Inference, error) {
 		if err != nil {
 			return nil, err
 		}
-		mods, pkgs, warns := scanGo(r, dirs, c)
+		if !r.Lang("go") {
+			scans = append(scans, &repoScan{repo: r})
+			continue
+		}
+		mods, pkgs, warns := scanGo(r, dirs, w.Outs(r), c)
 		inf.Warnings[r] = append(inf.Warnings[r], warns...)
 		scans = append(scans, &repoScan{repo: r, mods: mods, pkgs: pkgs})
 		allMods = append(allMods, mods...)
@@ -117,14 +135,46 @@ func infer(w *build.Workspace, c *scanCache) (*build.Inference, error) {
 			}
 			want[m.dir] = append(want[m.dir], Rule{Kind: build.KindGoModule, Name: goModName, Srcs: srcs})
 		}
+		// cgo needs both declared: a target can't name a toolchain
+		// the workspace doesn't have.
+		cc := w.Toolchains[build.CToolchain] != nil && w.Toolchains["go"] != nil
 		for _, p := range s.pkgs {
-			rules, warns := goRules(p, byImport, allMods)
+			rules, warns := goRules(p, byImport, allMods, cc)
 			want[p.dir] = append(want[p.dir], rules...)
 			inf.Warnings[s.repo] = append(inf.Warnings[s.repo], warns...)
 		}
 		inf.Targets[s.repo] = want
 	}
+	if err := protoRules(w, inf, c); err != nil {
+		return nil, err
+	}
 	return inf, nil
+}
+
+// needsCgo reports whether p or a package of the workspace it imports,
+// directly or not, compiles C: go build compiles them all, so each
+// needs the C toolchain.
+func needsCgo(p *goPkg, imports []string, byImport map[string]*goPkg) bool {
+	if p.needsCgo == 0 {
+		p.needsCgo = -1 // an import cycle isn't ours to report
+		if p.cgo {
+			p.needsCgo = 1
+		}
+		for _, imp := range p.imports {
+			if dep := byImport[imp]; dep != nil && dep != p && needsCgo(dep, nil, byImport) {
+				p.needsCgo = 1
+			}
+		}
+	}
+	if p.needsCgo == 1 {
+		return true
+	}
+	for _, imp := range imports {
+		if dep := byImport[imp]; dep != nil && dep != p && needsCgo(dep, nil, byImport) {
+			return true
+		}
+	}
+	return false
 }
 
 // ownFiles keeps each package's test files to those it owns: not in
@@ -183,7 +233,7 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 	}
 	for _, r := range w.Repos {
 		if r.Infer {
-			if inDirs(r.Dir, opts.Dirs) || under(opts.Dirs, r.Dir) {
+			if (inDirs(r.Dir, opts.Dirs) || under(opts.Dirs, r.Dir)) && len(owned(r)) > 0 {
 				res.Inferring = append(res.Inferring, r)
 			}
 			continue
@@ -210,7 +260,7 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 			if old == nil && len(want[dir]) == 0 {
 				continue
 			}
-			out, warns, err := merge(file, old, want[dir])
+			out, warns, err := merge(file, old, want[dir], owned(r))
 			res.Warnings = append(res.Warnings, warns...)
 			if err != nil {
 				res.Warnings = append(res.Warnings, err.Error())
@@ -267,7 +317,7 @@ func Apply(changes []Change) error {
 }
 
 // goRules is a package's go_library or go_binary and its go_test.
-func goRules(p *goPkg, byImport map[string]*goPkg, mods []*goModule) ([]Rule, []string) {
+func goRules(p *goPkg, byImport map[string]*goPkg, mods []*goModule, cc bool) ([]Rule, []string) {
 	from := label.Label{Repo: p.mod.repo.Name, Pkg: p.dir}
 	modDep := Rel(p.mod.label(), from)
 	var warns []string
@@ -298,14 +348,14 @@ func goRules(p *goPkg, byImport map[string]*goPkg, mods []*goModule) ([]Rule, []
 		if p.name == "main" {
 			kind = build.KindGoBinary
 		}
-		rules = append(rules, Rule{Kind: kind, Name: name, Srcs: union(p.srcs, p.embeds), Deps: deps(p.imports)})
+		rules = append(rules, Rule{Kind: kind, Name: name, Srcs: union(p.srcs, p.embeds), Deps: deps(p.imports), Cgo: cc && needsCgo(p, nil, byImport)})
 	}
 	if len(p.testSrcs) > 0 {
 		d := deps(p.testImps)
 		if len(p.srcs) > 0 {
 			d = sortLabels(append(d, ":"+name))
 		}
-		r := Rule{Kind: build.KindGoTest, Name: name + "_test", Srcs: union(union(p.testSrcs, p.testEmbeds), p.testFiles), Deps: d}
+		r := Rule{Kind: build.KindGoTest, Name: name + "_test", Srcs: union(union(p.testSrcs, p.testEmbeds), p.testFiles), Deps: d, Cgo: cc && needsCgo(p, p.testImps, byImport)}
 		if p.testdata {
 			r.Globs = []string{"testdata/**"}
 		}

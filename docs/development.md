@@ -18,10 +18,11 @@ Go, with `github.com/hashicorp/hcl/v2` for the build files.
 cmd/everything     the CLI
 internal/build     loads everything.hcl and BUILD.hcl files into targets
 internal/graph     checks refs and cycles, answers queries
-internal/gen       Go targets from the code, and gen's BUILD.hcl files
+internal/gen       Go and proto targets from the code, and gen's BUILD.hcl files
 internal/label     labels and patterns
 internal/glob      glob()
-internal/fetch     toolchains, the lock, go mod download
+internal/fetch     toolchains, git repos, the lock, go mod download
+internal/xz        reads .xz, for toolchain archives
 internal/run       actions and their keys
 internal/cas       the local cache's blobs and action results
 internal/gc        trimming the cache

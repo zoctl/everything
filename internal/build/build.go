@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -122,20 +123,99 @@ func (w *Workspace) Dirs(r *Repo) ([]string, error) {
 	if d, ok := w.dirs[r]; ok {
 		return d, nil
 	}
-	d, err := w.newTree(r).dirs()
+	d, protos, err := w.newTree(r).dirs()
 	if err == nil && w.dirs != nil {
 		w.dirs[r] = d
+		w.protos[r] = protos
 	}
 	return d, err
 }
 
-func (t *tree) dirs() ([]string, error) {
+// Protos returns r's .proto files by directory, as Dirs has them: the
+// names in each, sorted.
+func (w *Workspace) Protos(r *Repo) (map[string][]string, error) {
+	if _, err := w.Dirs(r); err != nil {
+		return nil, err
+	}
+	return w.protos[r], nil
+}
+
+// Outs returns what the targets in r's BUILD.hcl files say they make,
+// by package directory and relative to it, for inference to find the
+// files that aren't there yet. It keeps to what it can read: a BUILD.hcl
+// or an outs with an error is left for loading to report.
+func (w *Workspace) Outs(r *Repo) map[string][]string {
+	dirs, err := w.Dirs(r)
+	if err != nil {
+		return nil
+	}
+	t := w.newTree(r)
+	out := map[string][]string{}
+	for _, rel := range dirs {
+		dir := filepath.Join(r.Dir, filepath.FromSlash(rel))
+		file := filepath.Join(dir, BuildFile)
+		src, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		f, diags := w.parser.ParseHCL(src, w.display(file))
+		if diags.HasErrors() {
+			continue
+		}
+		body := f.Body.(*hclsyntax.Body)
+		pl := &pkgLoader{w: w, t: t, pkg: label.Label{Repo: r.Name, Pkg: rel}, dir: dir}
+		var localBlocks []*hclsyntax.Block
+		for _, b := range body.Blocks {
+			if b.Type == "locals" {
+				localBlocks = append(localBlocks, b)
+			}
+		}
+		var locals cty.Value
+		evaluated := false
+		for _, b := range body.Blocks {
+			if b.Type == "locals" || len(b.Labels) != 1 {
+				continue
+			}
+			a := b.Body.Attributes["outs"]
+			if a == nil {
+				if rule := r.Rules[b.Type]; rule != nil {
+					out[rel] = append(out[rel], rule.Outs...)
+				}
+				continue
+			}
+			if !evaluated {
+				locals, _ = pl.locals(localBlocks)
+				evaluated = true
+			}
+			outs, _, ds := evalStrings(a, pl.ctx(locals, b.Labels[0]))
+			if ds.HasErrors() {
+				continue
+			}
+			out[rel] = append(out[rel], outs...)
+		}
+	}
+	return out
+}
+
+func (t *tree) dirs() ([]string, map[string][]string, error) {
 	var out []string
+	protos := map[string][]string{}
 	err := filepath.WalkDir(t.repo.Dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if !d.IsDir() {
+			if n := d.Name(); strings.HasSuffix(n, ".proto") && !strings.HasPrefix(n, ".") {
+				rp, err := filepath.Rel(t.repo.Dir, filepath.Dir(p))
+				if err != nil {
+					return err
+				}
+				rel := filepath.ToSlash(rp)
+				if rel == "." {
+					rel = ""
+				}
+				protos[rel] = append(protos[rel], n)
+			}
 			return nil
 		}
 		rel := ""
@@ -152,7 +232,7 @@ func (t *tree) dirs() ([]string, error) {
 		out = append(out, rel)
 		return nil
 	})
-	return out, err
+	return out, protos, err
 }
 
 // loadRepo finds r's packages, the directories with a BUILD.hcl or
@@ -264,6 +344,7 @@ func (w *Workspace) loadPackage(t *tree, pkg string, inferred []Inferred) hcl.Di
 		if prev := byName[in.Name]; prev != nil {
 			if prev.t.Kind == in.Kind {
 				diags = append(diags, pl.addInferred(prev, in)...)
+				pl.addCgo(prev, in)
 			}
 			continue
 		}
@@ -524,7 +605,16 @@ func (pl *pkgLoader) inferred(in Inferred) (*pending, hcl.Diagnostics) {
 	t := &Target{Label: label.Label{Repo: pl.pkg.Repo, Pkg: pl.pkg.Pkg, Name: in.Name}, Kind: in.Kind, Range: rng}
 	p := &pending{t: t}
 	diags := pl.addInferred(p, in)
-	return p, append(diags, pl.defaults(p, map[string]bool{})...)
+	diags = append(diags, pl.defaults(p, map[string]bool{})...)
+	pl.addCgo(p, in)
+	return p, diags
+}
+
+// addCgo gives a target that compiles C the cc toolchain.
+func (pl *pkgLoader) addCgo(p *pending, in Inferred) {
+	if in.Cgo && pl.w.Toolchains[CToolchain] != nil && !slices.Contains(p.t.Toolchains, CToolchain) {
+		p.t.Toolchains = append(p.t.Toolchains, CToolchain)
+	}
 }
 
 // addInferred adds an inferred target's srcs and deps to p's.

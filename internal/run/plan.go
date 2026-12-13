@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -248,6 +249,11 @@ func (n *node) command(tools *fetch.Tools) (*reapi.Command, error) {
 			env[k] = v
 		}
 		plat[ToolchainProperty+name] = tc.Key
+	}
+	// go beside a C toolchain compiles C: cgo is off only for want of
+	// a declared compiler.
+	if slices.Contains(n.t.Toolchains, "go") && slices.Contains(n.t.Toolchains, build.CToolchain) {
+		env["CGO_ENABLED"] = "1"
 	}
 	if len(n.t.Toolchains) > 0 {
 		plat[ToolchainsProperty] = strings.Join(n.t.Toolchains, ",")

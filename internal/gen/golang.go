@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,8 @@ type goPkg struct {
 	testEmbeds []string
 	testFiles  []string // files beside the tests that they name
 	testdata   bool     // testdata has files the tests can read
+	cgo        bool     // a file of it imports "C"
+	needsCgo   int8     // cgo or something it imports is: 0 unknown, 1 yes, -1 no
 }
 
 func (p *goPkg) target() string {
@@ -100,7 +103,7 @@ var otherSrcs = map[string]bool{".s": true, ".S": true, ".c": true, ".h": true, 
 
 // scanGo finds r's Go modules and packages among dirs, the directories
 // the loader would see, reading Go files through c when it isn't nil.
-func scanGo(r *build.Repo, dirs []string, c *scanCache) ([]*goModule, []*goPkg, []string) {
+func scanGo(r *build.Repo, dirs []string, outs map[string][]string, c *scanCache) ([]*goModule, []*goPkg, []string) {
 	var warns []string
 	mods := map[string]*goModule{}
 	var modList []*goModule
@@ -129,7 +132,7 @@ func scanGo(r *build.Repo, dirs []string, c *scanCache) ([]*goModule, []*goPkg, 
 		if m == nil {
 			continue
 		}
-		p, w := readGoDir(r, d, m, c)
+		p, w := readGoDir(r, d, m, goOuts(outs[d]), c)
 		warns = append(warns, w...)
 		if p != nil {
 			pkgs = append(pkgs, p)
@@ -184,9 +187,23 @@ func modulePath(src []byte) (string, int) {
 	return mod, minor
 }
 
+// goOuts keeps the Go files among a package's outs that are in its own
+// directory: what a target there makes for the package to compile.
+func goOuts(outs []string) []string {
+	var out []string
+	for _, o := range outs {
+		if strings.HasSuffix(o, ".go") && !strings.Contains(o, "/") && !strings.HasPrefix(o, ".") && !strings.HasPrefix(o, "_") {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
 // readGoDir reads the Go files in one directory, nil when there are
-// none.
-func readGoDir(r *build.Repo, dir string, m *goModule, c *scanCache) (*goPkg, []string) {
+// none. made are the Go files its BUILD.hcl targets make: they're in
+// the package whether or not they're there yet, and since they can't
+// be read their imports are for the BUILD.hcl to add.
+func readGoDir(r *build.Repo, dir string, m *goModule, made []string, c *scanCache) (*goPkg, []string) {
 	abs := filepath.Join(r.Dir, filepath.FromSlash(dir))
 	entries, err := os.ReadDir(abs)
 	if err != nil {
@@ -237,10 +254,20 @@ func readGoDir(r *build.Repo, dir string, m *goModule, c *scanCache) (*goPkg, []
 		}
 		names[f.pkg] = append(names[f.pkg], n)
 		p.srcs = append(p.srcs, n)
+		p.cgo = p.cgo || f.cgo
 		for _, i := range f.imports {
 			imports[i] = true
 		}
 		embeds = append(embeds, f.embeds...)
+	}
+	for _, n := range made {
+		switch {
+		case slices.Contains(p.srcs, n) || slices.Contains(p.testSrcs, n):
+		case strings.HasSuffix(n, "_test.go"):
+			p.testSrcs = append(p.testSrcs, n)
+		default:
+			p.srcs = append(p.srcs, n)
+		}
 	}
 	if len(p.srcs) == 0 && len(p.testSrcs) == 0 {
 		return nil, warns
@@ -311,6 +338,7 @@ type goFile struct {
 	embeds  []string // go:embed patterns
 	build   []string // //go:build lines
 	names   []string // a test's strings that could name a file
+	cgo     bool     // it imports "C"
 }
 
 // builds reports whether some build of a module whose go line is
@@ -348,9 +376,14 @@ func readGoFile(name string) (*goFile, error) {
 	}
 	for _, i := range f.Imports {
 		p, err := strconv.Unquote(i.Path.Value)
-		if err == nil {
-			gf.imports = append(gf.imports, p)
+		if err != nil {
+			continue
 		}
+		if p == "C" {
+			gf.cgo = true
+			continue
+		}
+		gf.imports = append(gf.imports, p)
 	}
 	if strings.HasSuffix(name, "_test.go") {
 		gf.names = fileNames(fset, name, src)

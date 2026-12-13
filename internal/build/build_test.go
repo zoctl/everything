@@ -261,7 +261,7 @@ func TestErrors(t *testing.T) {
 		{"reserved name", map[string]string{"BUILD.hcl": `group "all" {}`}, []string{"kept for patterns"}},
 		{"missing repo", map[string]string{"everything.hcl": `repo "x" { path = "nope" }`}, []string{"Missing repo", `repo "x"`}},
 		{"rule shadows builtin", map[string]string{"everything.hcl": `rule "genrule" {}`}, []string{"is a built-in kind"}},
-		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule and toolchain blocks"}},
+		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule, toolchain and gen blocks"}},
 		{"constraint on another toolchain", map[string]string{"everything.hcl": `toolchain "node" {
   version = "~> 22.0"
   url     = "https://example.com/node.tar.gz"

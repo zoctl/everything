@@ -45,8 +45,8 @@ root, with the newest Go when there's Go code and its sums in
 | --- | --- |
 | [docs/workspace.md](docs/workspace.md) | repos and packages, `everything.hcl`, `required_version`, labels and patterns |
 | [docs/build-files.md](docs/build-files.md) | `BUILD.hcl`: kinds, attributes, `srcs` labels, functions |
-| [docs/go.md](docs/go.md) | Go targets worked out from the code, and `gen` to write them down |
-| [docs/toolchains.md](docs/toolchains.md) | `toolchain` blocks, Go from go.dev, `everything.hcl.lock` |
+| [docs/go.md](docs/go.md) | Go and proto targets worked out from the code, the `gen` block, and `gen` to write them down |
+| [docs/toolchains.md](docs/toolchains.md) | `toolchain` blocks, Go from go.dev, cgo with a C toolchain, `everything.hcl.lock` |
 | [docs/actions.md](docs/actions.md) | `build` and `test`: what an action sees, the sandbox, keys and outputs |
 | [docs/cache.md](docs/cache.md) | what the cache holds, its limits and `gc` |
 | [docs/cli.md](docs/cli.md) | every command and flag |

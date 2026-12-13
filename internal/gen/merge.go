@@ -10,6 +10,8 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
+
+	"github.com/zoctl/everything/internal/build"
 )
 
 // merge puts the wanted rules into a BUILD.hcl's source and returns it
@@ -17,8 +19,10 @@ import (
 // rewritten, and goes when gen no longer finds it, unless it has more
 // than srcs and deps; then gen leaves it and says so. A "# keep"
 // comment on a target, or on its srcs or deps, keeps gen's hands off
-// it. Comments and every other target stay as they are.
-func merge(file string, old []byte, want []Rule) ([]byte, []string, error) {
+// it, and one on an element of either list keeps that element. Comments
+// and every other target stay as they are. kinds are the ones gen owns
+// here.
+func merge(file string, old []byte, want []Rule, kinds map[string]bool) ([]byte, []string, error) {
 	f, diags := hclwrite.ParseConfig(old, file, hcl.InitialPos)
 	if diags.HasErrors() {
 		return nil, nil, fmt.Errorf("%s: %s", file, diags.Error())
@@ -37,7 +41,7 @@ func merge(file string, old []byte, want []Rule) ([]byte, []string, error) {
 		}
 		name := labels[0]
 		r := wanted[name]
-		if !Kinds[b.Type()] {
+		if !kinds[b.Type()] {
 			if r != nil {
 				warns = append(warns, fmt.Sprintf("%s: %s %q is already a %s, so gen leaves it out", file, r.Kind, name, b.Type()))
 				done[name] = true
@@ -93,40 +97,115 @@ func extraAttrs(b *hclwrite.Body) []string {
 }
 
 func setAttrs(b *hclwrite.Body, r *Rule) {
-	set := func(name string, toks hclwrite.Tokens) {
-		if a := b.GetAttribute(name); a != nil && (keep(a.LeadComments()) || keep(a.LineComments())) {
-			return
+	owns := func(name string) (bool, map[string]bool) {
+		a := b.GetAttribute(name)
+		if a == nil {
+			return true, nil
 		}
+		if keep(a.LeadComments()) || keep(a.LineComments()) {
+			return false, nil
+		}
+		return true, keptItems(a.Expr().BuildTokens(nil))
+	}
+	set := func(name string, toks hclwrite.Tokens) {
 		if toks == nil {
 			b.RemoveAttribute(name)
 			return
 		}
 		b.SetAttributeRaw(name, toks)
 	}
-	var srcs hclwrite.Tokens
-	switch {
-	case len(r.Globs) > 0 && len(r.Srcs) > 0:
-		srcs = hclwrite.TokensForFunctionCall("concat", list(r.Srcs), globCall(r.Globs))
-	case len(r.Globs) > 0:
-		srcs = globCall(r.Globs)
-	case len(r.Srcs) > 0:
-		srcs = list(r.Srcs)
+	if ok, kept := owns("srcs"); ok {
+		items := r.Srcs
+		if len(kept) > 0 {
+			items = union(items, keys(kept))
+		}
+		var srcs hclwrite.Tokens
+		switch {
+		case len(r.Globs) > 0 && len(items) > 0:
+			srcs = hclwrite.TokensForFunctionCall("concat", list(items, kept), globCall(r.Globs))
+		case len(r.Globs) > 0:
+			srcs = globCall(r.Globs)
+		case len(items) > 0:
+			srcs = list(items, kept)
+		}
+		set("srcs", srcs)
 	}
-	set("srcs", srcs)
-	var deps hclwrite.Tokens
-	if len(r.Deps) > 0 {
-		deps = list(r.Deps)
+	if ok, kept := owns("deps"); ok {
+		items := r.Deps
+		if len(kept) > 0 {
+			items = sortLabels(append(append([]string(nil), items...), keys(kept)...))
+		}
+		var deps hclwrite.Tokens
+		if len(items) > 0 {
+			deps = list(items, kept)
+		}
+		set("deps", deps)
 	}
-	set("deps", deps)
+	// A target that compiles C names its toolchains; gen writes them
+	// once and leaves them to the file after.
+	if r.Cgo && b.GetAttribute("toolchains") == nil {
+		b.SetAttributeRaw("toolchains", list([]string{"go", build.CToolchain}, nil))
+	}
+}
+
+// keptItems are the strings of a list that have a "# keep" comment:
+// after them on their line, or on the line above.
+func keptItems(toks hclwrite.Tokens) map[string]bool {
+	var kept map[string]bool
+	add := func(s string) {
+		if kept == nil {
+			kept = map[string]bool{}
+		}
+		kept[s] = true
+	}
+	last, have, next := "", false, false
+	for i, t := range toks {
+		switch t.Type {
+		case hclsyntax.TokenQuotedLit:
+			// Only a whole literal: "a.go", not "${x}.go".
+			if i == 0 || i+1 >= len(toks) || toks[i-1].Type != hclsyntax.TokenOQuote || toks[i+1].Type != hclsyntax.TokenCQuote {
+				continue
+			}
+			v, diags := hclsyntax.ParseExpression([]byte(`"`+string(t.Bytes)+`"`), "", hcl.InitialPos)
+			if diags.HasErrors() {
+				continue
+			}
+			val, diags := v.Value(nil)
+			if diags.HasErrors() || !val.Type().Equals(cty.String) || val.IsNull() {
+				continue
+			}
+			last, have = val.AsString(), true
+			if next {
+				add(last)
+				next = false
+			}
+		case hclsyntax.TokenNewline:
+			have = false
+		case hclsyntax.TokenComment:
+			// A # or // comment holds its line's end.
+			if keepRE.Match(bytes.TrimSpace(t.Bytes)) {
+				if have {
+					add(last)
+				} else {
+					next = true
+				}
+			}
+			if bytes.HasSuffix(t.Bytes, []byte("\n")) {
+				have = false
+			}
+		}
+	}
+	return kept
 }
 
 func globCall(patterns []string) hclwrite.Tokens {
-	return hclwrite.TokensForFunctionCall("glob", list(patterns))
+	return hclwrite.TokensForFunctionCall("glob", list(patterns, nil))
 }
 
-// list writes strings as a list, one a line when there's more than one.
-func list(items []string) hclwrite.Tokens {
-	if len(items) == 1 {
+// list writes strings as a list, one a line when there's more than one
+// or a kept one, which gets its "# keep" back.
+func list(items []string, kept map[string]bool) hclwrite.Tokens {
+	if len(items) == 1 && !kept[items[0]] {
 		return hclwrite.TokensForTuple([]hclwrite.Tokens{hclwrite.TokensForValue(cty.StringVal(items[0]))})
 	}
 	toks := hclwrite.Tokens{
@@ -135,10 +214,12 @@ func list(items []string) hclwrite.Tokens {
 	}
 	for _, s := range items {
 		toks = append(toks, hclwrite.TokensForValue(cty.StringVal(s))...)
-		toks = append(toks,
-			&hclwrite.Token{Type: hclsyntax.TokenComma, Bytes: []byte(",")},
-			&hclwrite.Token{Type: hclsyntax.TokenNewline, Bytes: []byte("\n")},
-		)
+		toks = append(toks, &hclwrite.Token{Type: hclsyntax.TokenComma, Bytes: []byte(",")})
+		if kept[s] {
+			toks = append(toks, &hclwrite.Token{Type: hclsyntax.TokenComment, Bytes: []byte("# keep\n"), SpacesBefore: 1})
+			continue
+		}
+		toks = append(toks, &hclwrite.Token{Type: hclsyntax.TokenNewline, Bytes: []byte("\n")})
 	}
 	return append(toks, &hclwrite.Token{Type: hclsyntax.TokenCBrack, Bytes: []byte("]")})
 }

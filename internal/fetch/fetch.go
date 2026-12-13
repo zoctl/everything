@@ -9,6 +9,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/bzip2"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -30,6 +31,7 @@ import (
 	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/graph"
 	"github.com/zoctl/everything/internal/label"
+	"github.com/zoctl/everything/internal/xz"
 )
 
 // A Fetcher fetches into a cache directory.
@@ -492,14 +494,21 @@ func (f *Fetcher) unpackInto(archive *os.File, sum string) error {
 	return os.Chmod(dir, 0o555)
 }
 
-// unpack unpacks a .tar.gz, .tar or .zip into dir, by its first bytes.
+// unpack unpacks a .tar.gz, .tar.xz, .tar.bz2, .tar or .zip into dir,
+// by its first bytes.
 func unpack(f *os.File, dir string) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	br := bufio.NewReader(f)
-	magic, _ := br.Peek(4)
+	magic, _ := br.Peek(6)
 	switch {
+	case bytes.HasPrefix(magic, []byte("BZh")):
+		return untar(bzip2.NewReader(br), dir)
+	case bytes.HasPrefix(magic, []byte("\xfd7zXZ\x00")):
+		return untar(xz.NewReader(br), dir)
+	case bytes.HasPrefix(magic, []byte("\x28\xb5\x2f\xfd")):
+		return errors.New("it's a zstd archive, which isn't supported: .tar.gz, .tar.xz, .tar.bz2, .tar and .zip are")
 	case bytes.HasPrefix(magic, []byte{0x1f, 0x8b}):
 		zr, err := gzip.NewReader(br)
 		if err != nil {

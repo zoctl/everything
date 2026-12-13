@@ -13,7 +13,7 @@ import (
 
 // scanFormat changes whenever what readGoFile keeps does, so caches
 // from older versions go unread.
-const scanFormat = 2
+const scanFormat = 3
 
 // A scanCache keeps what readGoFile found in each Go file by its
 // absolute path, with the size and modification time it had, so the
@@ -33,6 +33,7 @@ type cachedFile struct {
 	Embeds  []string
 	Build   []string
 	Names   []string
+	Cgo     bool
 	Err     string
 }
 
@@ -84,7 +85,7 @@ func (c *scanCache) read(name string) (*goFile, error) {
 	if err != nil {
 		e.Err = err.Error()
 	} else {
-		e.Pkg, e.Imports, e.Embeds, e.Build, e.Names = f.pkg, f.imports, f.embeds, f.build, f.names
+		e.Pkg, e.Imports, e.Embeds, e.Build, e.Names, e.Cgo = f.pkg, f.imports, f.embeds, f.build, f.names, f.cgo
 	}
 	c.new[name] = e
 	return f, err
@@ -94,7 +95,36 @@ func (e cachedFile) goFile() (*goFile, error) {
 	if e.Err != "" {
 		return nil, cachedErr(e.Err)
 	}
-	return &goFile{pkg: e.Pkg, imports: e.Imports, embeds: e.Embeds, build: e.Build, names: e.Names}, nil
+	return &goFile{pkg: e.Pkg, imports: e.Imports, embeds: e.Embeds, build: e.Build, names: e.Names, cgo: e.Cgo}, nil
+}
+
+// readProto is protoImports through the cache.
+func (c *scanCache) readProto(name string) ([]string, error) {
+	if c == nil {
+		return protoImports(name)
+	}
+	fi, err := os.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	size, mod := fi.Size(), fi.ModTime().UnixNano()
+	if e, ok := c.old[name]; ok && e.Size == size && e.Mod == mod {
+		c.new[name] = e
+		if e.Err != "" {
+			return nil, cachedErr(e.Err)
+		}
+		return e.Imports, nil
+	}
+	imports, err := protoImports(name)
+	if c.now.Sub(fi.ModTime()) < 2*time.Second {
+		return imports, err
+	}
+	e := cachedFile{Size: size, Mod: mod, Imports: imports}
+	if err != nil {
+		e.Err = err.Error()
+	}
+	c.new[name] = e
+	return imports, err
 }
 
 type cachedErr string

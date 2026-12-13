@@ -36,6 +36,10 @@ and cargo's `target` have) are skipped.
 ignore = ["node_modules", "third_party/big"]
 infer  = false                  # only BUILD.hcl targets in this repo
 
+gen {
+  proto = false                 # no proto_library targets worked out here
+}
+
 required_version = "~> 0.5"     # 0.5 or later, before 1.0
 
 repo "shared" {
@@ -64,7 +68,8 @@ rule "go_test" {
 ```
 
 `repo` and `toolchain` blocks only count in the workspace root. Each
-repo's own `everything.hcl` holds its rules, ignores and `infer`, so a repo
+repo's own `everything.hcl` holds its rules, ignores, `infer` and `gen`
+block ([go.md](go.md)), so a repo
 reads the same whether it's the workspace or a dependency of one. A
 `rule` declares a kind of target: its `cmd`, `outs`, `out_dirs`,
 `tools`, `toolchains`, `env`, `tags` and `platform` are defaults a

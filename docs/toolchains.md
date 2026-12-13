@@ -1,7 +1,8 @@
 # Toolchains
 
 A `toolchain` block in the workspace's `everything.hcl` is an archive
-(`.tar.gz`, `.tar` or `.zip`) actions run tools from.
+(`.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar` or `.zip`) actions run tools
+from.
 
 ```hcl
 toolchain "go" {
@@ -38,6 +39,37 @@ only read; `go` checks them against `go.sum`. Its `version` can be a
 constraint, as in `required_version`, or left out for the newest: the
 newest stable release it allows is picked from go.dev. Every other
 toolchain takes one exact version.
+
+## cc
+
+Go's toolchain turns cgo off, as the C compiler would be the host's.
+Declaring one named `cc` turns it back on: a target with both `go` and
+`cc` in its `toolchains` runs with `CGO_ENABLED=1`, unless its own
+`env` says otherwise. Inferred Go targets get both on their own when
+one of their files has `import "C"`, or when a package of the
+workspace they import does, as `go build` compiles those too. Zig is a
+C compiler in one archive:
+
+```hcl
+toolchain "cc" {
+  version = "0.15.2"
+  url     = "https://ziglang.org/download/${version}/zig-${replace(replace(arch, "amd64", "x86_64"), "arm64", "aarch64")}-${replace(os, "darwin", "macos")}-${version}.tar.xz"
+  strip   = "zig-${replace(replace(arch, "amd64", "x86_64"), "arm64", "aarch64")}-${replace(os, "darwin", "macos")}-${version}"
+  path    = ["."]
+  env     = { CC = "zig cc", CXX = "zig c++" }
+  caches  = ["ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR"]
+}
+```
+
+On Linux that builds and tests cgo packages with nothing from the
+host. On macOS it compiles them, but linking a binary or a test needs
+libraries from Apple's SDK (`-lresolv` for a start), which no archive
+can carry and the sandbox keeps out of reach with Xcode: there, cgo
+packages build as libraries only.
+
+A module outside the workspace that uses cgo needs `cc` on the targets
+that import it: inference reads only the workspace's own files, so a
+`BUILD.hcl` says it, `toolchains = ["go", "cc"]`.
 
 ## everything.hcl.lock
 
