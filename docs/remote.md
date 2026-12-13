@@ -29,6 +29,10 @@ everything: 2 actions: 0 ran, 2 cached; 1 test: 1 passed; 3 remote
 The count after the last `;` is how many actions the server ran or had
 the result of.
 
+With a server, toolchains are unpacked and Go modules downloaded when
+the first action runs here, not before. A build the cache has all of
+fetches nothing, which is most of what a clean CI machine saves.
+
 Results made without the sandbox aren't added, as they aren't cached
 here. `-remote-upload=false`, or `upload = false` in the block, reads
 the cache and adds nothing: for a laptop reading what CI writes. A cache

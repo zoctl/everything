@@ -226,6 +226,18 @@ func TestRemoteCache(t *testing.T) {
 	third := r.buildWith(dir, "cache2", false, true, "//a:here")
 	third.check(t, map[string]run.Status{"//a:loud": run.Cached, "//a:tree": run.Cached, "//a:from_tree": run.Cached, "//a:here": run.Cached}, nil)
 
+	// A machine the cache has everything for unpacks no toolchain; the
+	// one that ran the actions did.
+	fourth := r.buildWith(dir, "cache5", false, true, "//a:here")
+	fourth.check(t, map[string]run.Status{"//a:loud": run.Cached, "//a:tree": run.Cached, "//a:from_tree": run.Cached, "//a:here": run.Cached},
+		map[string]bool{"//a:loud": true, "//a:tree": true, "//a:from_tree": true, "//a:here": true})
+	if entries, _ := os.ReadDir(filepath.Join(dir, "cache5", "toolchains")); len(entries) != 0 {
+		t.Errorf("a build with nothing to run unpacked %d toolchains", len(entries))
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, "cache1", "toolchains")); len(entries) == 0 {
+		t.Error("the build that ran the actions unpacked no toolchain")
+	}
+
 	// What ran without a sandbox isn't shared.
 	writeFiles(t, dir, map[string]string{"ws/a/in.txt": "other\n"})
 	r.buildWith(dir, "cache3", false, false, "//a:loud").check(t, map[string]run.Status{"//a:loud": run.Ran}, nil)

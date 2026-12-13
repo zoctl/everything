@@ -60,7 +60,8 @@ modules are fetched first, as everything fetch does.
 
 With a remote server, from -remote-cache, $EVERYTHING_REMOTE_CACHE or
 the workspace's remote block, results come from its cache and what runs
-here is added to it. With -remote-exec, $EVERYTHING_REMOTE_EXEC or the
+here is added to it; toolchains and modules are then fetched when the
+first action runs here. With -remote-exec, $EVERYTHING_REMOTE_EXEC or the
 block's exec, the actions run on its workers, all but those tagged
 local. everything serve is such a server.`
 	fs := a.flags(name, "[-j n] [-k] [-sandbox=false] [-remote-cache url] [-remote-exec url] patterns", help)

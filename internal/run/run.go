@@ -160,7 +160,10 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 	if f == nil {
 		f = &fetch.Fetcher{Dir: opts.Store.Dir()}
 	}
-	f.KeysOnly = remoteOnly
+	// With a remote server an action may never run here, so All only
+	// works out the keys, and the first action that does run here
+	// unpacks the toolchains and downloads the Go modules.
+	f.KeysOnly = opts.Remote != nil
 	tools, err := f.All(ctx, w, g, roots)
 	if err != nil {
 		return nil, err
@@ -176,6 +179,14 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 		upload:   opts.Remote != nil && !opts.NoUpload && !opts.NoSandbox,
 		warn:     opts.Warn,
 		archives: map[string]archive{},
+	}
+	if f.KeysOnly {
+		r.unpack = func() (*fetch.Tools, error) {
+			f.KeysOnly = false
+			return f.All(ctx, w, g, roots)
+		}
+	} else {
+		r.here = tools
 	}
 	jobs := opts.Jobs
 	if jobs <= 0 {
@@ -271,6 +282,24 @@ type runner struct {
 	archives map[string]archive
 	sending  sync.Mutex // held while an archive is fetched and uploaded
 	warned   bool
+
+	// here is tools unpacked on this machine, with the Go modules
+	// downloaded: from the start without a remote server, else from
+	// unpack, once.
+	here     *fetch.Tools
+	hereErr  error
+	hereOnce sync.Once
+	unpack   func() (*fetch.Tools, error)
+}
+
+// unpacked returns the toolchains as an action running here gets them.
+func (r *runner) unpacked() (*fetch.Tools, error) {
+	r.hereOnce.Do(func() {
+		if r.here == nil {
+			r.here, r.hereErr = r.unpack()
+		}
+	})
+	return r.here, r.hereErr
 }
 
 // An archive is a toolchain's, as a remote worker is sent it.
@@ -420,9 +449,13 @@ func (r *runner) localRun(ctx context.Context, n *node, cmd *reapi.Command, file
 	if host := build.Platform(); n.platform != host {
 		return nil, nil, fmt.Errorf("its platform is %s and this machine is %s: a remote server with such a worker can run it", n.platform, host)
 	}
-	j := Job{Cmd: cmd, Files: files, Tools: r.tools, Network: hasTag(n.t, NetworkTag)}
+	tools, err := r.unpacked()
+	if err != nil {
+		return nil, nil, err
+	}
+	j := Job{Cmd: cmd, Files: files, Tools: tools, Network: hasTag(n.t, NetworkTag)}
 	for _, name := range n.t.Toolchains {
-		tc := r.tools.Toolchains[name]
+		tc := tools.Toolchains[name]
 		if tc == nil || tc.Dir == "" {
 			return nil, nil, fmt.Errorf("toolchain %q isn't unpacked here", name)
 		}
