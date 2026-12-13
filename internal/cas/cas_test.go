@@ -2,6 +2,8 @@ package cas
 
 import (
 	"bytes"
+	"crypto/sha512"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -9,7 +11,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/reapi"
 )
 
@@ -178,5 +182,46 @@ func TestFromOutside(t *testing.T) {
 	}
 	if r, err := s.Action(empty); r == nil || err != nil {
 		t.Errorf("an empty result decodes to %v, %v", r, err)
+	}
+}
+
+// The longer hashes a server takes are entries to gc as SHA-256's are.
+func TestLongHashesAndGC(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("some data"), 1000)
+	h384, h512 := sha512.Sum384(data), sha512.Sum512(data)
+	var want []string
+	for _, sum := range [][]byte{h384[:], h512[:]} {
+		d := reapi.Digest{Hash: hex.EncodeToString(sum), Size: int64(len(data))}
+		if err := s.PutReader(bytes.NewReader(data), d); err != nil || !s.Has(d) {
+			t.Fatalf("PutReader with a hash of %d: %v", len(d.Hash), err)
+		}
+		want = append(want, "cas/"+d.Hash[:2]+"/"+d.Hash)
+	}
+	listed := func() map[string]bool {
+		t.Helper()
+		ents, err := gc.Entries(s.Dir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, e := range ents {
+			out[e.Path] = true
+		}
+		return out
+	}
+	if got := listed(); !got[want[0]] || !got[want[1]] {
+		t.Fatalf("gc lists %v, without %v", got, want)
+	}
+	// Nothing may stay, a day on.
+	res, err := gc.Run(s.Dir(), gc.Options{Max: 0, Now: time.Now().Add(24 * time.Hour)})
+	if err != nil || len(res.Removed) != 2 {
+		t.Fatalf("gc.Run removed %v, %v; want both blobs", res, err)
+	}
+	if got := listed(); got[want[0]] || got[want[1]] {
+		t.Errorf("gc left %v", got)
 	}
 }
