@@ -93,8 +93,10 @@ need and writes it to everything.hcl.lock: for go, the newest stable
 release its version allows and go.dev's sums of its archives; for any
 other, the sha256 of this platform's archive, which it fetches. What the
 lock has already stays, unless -upgrade. build, test and fetch pick what
-they need the same way. It prints each toolchain's version.`)
-	upgrade := fs.Bool("upgrade", false, "pick everything again: the newest go versions allowed, other archives summed again")
+they need the same way. The lock also holds the commit each git repo's
+ref was at when it was first loaded. It prints each toolchain's version
+and each git repo's commit.`)
+	upgrade := fs.Bool("upgrade", false, "pick everything again: the newest go versions allowed, other archives summed again, git repos' refs resolved again")
 	rest, err := parse(fs, args)
 	if err != nil {
 		return flagExit(err)
@@ -107,7 +109,9 @@ they need the same way. It prints each toolchain's version.`)
 	if !ok {
 		return 1
 	}
+	build.UpgradeRepos = *upgrade
 	w, diags := build.LoadConfig(root)
+	build.UpgradeRepos = false
 	if diags.HasErrors() {
 		a.printDiags(w, diags)
 		return 1
@@ -133,6 +137,11 @@ they need the same way. It prints each toolchain's version.`)
 			v = "-"
 		}
 		fmt.Fprintf(a.stdout, "%s %s\n", n, v)
+	}
+	for _, r := range w.Repos {
+		if r.Git != nil {
+			fmt.Fprintf(a.stdout, "@%s %s\n", r.Name, r.Git.Commit)
+		}
 	}
 	return 0
 }

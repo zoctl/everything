@@ -188,6 +188,9 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 			}
 			continue
 		}
+		if r.Git != nil {
+			continue // fetched, read-only: its BUILD.hcl files are its own
+		}
 		want := inf.Targets[r]
 		dirs, _ := w.Dirs(r)
 		for _, dir := range dirs {

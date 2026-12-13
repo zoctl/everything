@@ -75,6 +75,10 @@ type Workspace struct {
 
 	parser *hclparse.Parser
 	dirs   map[*Repo][]string
+	// repoLocks are the lock's repo entries by name, and lockStale says
+	// loading resolved a commit the lock doesn't have.
+	repoLocks map[string]GitRepo
+	lockStale bool
 }
 
 // A Repo is one source tree with its own labels: //pkg:name inside it,
@@ -89,7 +93,39 @@ type Repo struct {
 	Rules    map[string]*Rule
 	Packages []string // sorted
 	Range    hcl.Range
+	// Git is where a repo fetched from git comes from, nil for one
+	// that's a directory.
+	Git *GitRepo
 }
+
+// A GitRepo is a repo block's git source: a URL, the rev it names (a
+// tag, a branch or a commit, the default branch without one), and what
+// the lock holds for it: the commit that's checked out and the sha256
+// of its files.
+type GitRepo struct {
+	URL    string
+	Rev    string
+	Commit string
+	SHA256 string
+}
+
+// A GitSource fetches repos from git.
+type GitSource interface {
+	// Resolve returns the commit a tag or branch of the repository at
+	// url is at, its default branch's for "HEAD".
+	Resolve(url, rev string) (string, error)
+	// Checkout returns a directory holding the repository's files at
+	// commit, and their sha256.
+	Checkout(url, commit string) (dir, sum string, err error)
+}
+
+// Git is what loading uses for repo blocks with a git URL. Commands set
+// it; without one such a repo is an error.
+var Git GitSource
+
+// UpgradeRepos makes loading resolve every git repo's rev again
+// instead of taking the lock's commit.
+var UpgradeRepos bool
 
 // A Rule is a kind of target declared in a repo's everything.hcl. Its
 // attributes are defaults for the targets of that kind.
@@ -234,6 +270,19 @@ func LoadConfig(root string) (*Workspace, hcl.Diagnostics) {
 			w.Repos = append(w.Repos, r)
 		}
 	}
+	if !diags.HasErrors() {
+		// A lock entry for a repo that's gone goes too.
+		for name := range w.repoLocks {
+			if r := w.Repo(name); r == nil || r.Git == nil {
+				w.lockStale = true
+			}
+		}
+	}
+	if w.lockStale && !diags.HasErrors() {
+		if _, err := w.WriteLock(); err != nil {
+			diags = append(diags, errorf("Can't write "+LockFile, "%v", err))
+		}
+	}
 	return w, diags
 }
 
@@ -270,6 +319,8 @@ type repoDecl struct {
 	path  string
 	rng   hcl.Range
 	pathR hcl.Range
+	// git and rev are a repo fetched from git, instead of path.
+	git, rev string
 }
 
 // readConfig reads r's everything.hcl into r. In the workspace root it
@@ -378,19 +429,97 @@ func readRepoBlock(b *hclsyntax.Block, ctx *hcl.EvalContext) (repoDecl, hcl.Diag
 	for _, nb := range b.Body.Blocks {
 		diags = append(diags, unsupportedBlock(nb, "A repo block"))
 	}
+	set := map[string]hcl.Range{}
 	for _, a := range sortedAttrs(b.Body) {
-		if a.Name != "path" {
+		var dst *string
+		switch a.Name {
+		case "path":
+			dst = &d.path
+		case "git":
+			dst = &d.git
+		case "rev":
+			dst = &d.rev
+		default:
 			diags = append(diags, unsupportedAttr(a, "A repo block"))
 			continue
 		}
-		p, ds := evalString(a, ctx)
+		s, ds := evalString(a, ctx)
 		diags = append(diags, ds...)
-		d.path, d.pathR = p, a.Expr.Range()
+		*dst, set[a.Name] = s, a.Expr.Range()
+		if a.Name == "path" || a.Name == "git" {
+			d.pathR = a.Expr.Range()
+		}
 	}
-	if d.path == "" && !diags.HasErrors() {
-		diags = append(diags, errorAt(b.DefRange(), "Missing path", "repo %q needs a path to its directory, relative to %s.", d.name, ConfigFile))
+	if diags.HasErrors() {
+		return d, diags
+	}
+	switch {
+	case d.path == "" && d.git == "":
+		diags = append(diags, errorAt(b.DefRange(), "Missing path", "repo %q needs a path to its directory, relative to %s, or a git URL.", d.name, ConfigFile))
+	case d.path != "" && d.git != "":
+		diags = append(diags, errorAt(set["git"], "Invalid repo block", "repo %q has a path and a git URL; it's one or the other.", d.name))
+	case d.git == "" && d.rev != "":
+		diags = append(diags, errorAt(set["rev"], "Invalid repo block", "repo %q has a rev but no git URL.", d.name))
+	case strings.HasPrefix(d.git, "-") || strings.HasPrefix(d.rev, "-"):
+		diags = append(diags, errorAt(b.DefRange(), "Invalid repo block", "repo %q: a git URL or rev can't start with a dash.", d.name))
 	}
 	return d, diags
+}
+
+// ValidCommit reports whether s is a whole commit: 40 hex digits.
+func ValidCommit(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// gitDir returns the directory of a repo fetched from git: at the rev
+// when it's a commit, else at the lock's commit, else at what the rev
+// resolves to now. What it checks out has to match the lock's sha256.
+func (w *Workspace) gitDir(d repoDecl) (string, *GitRepo, hcl.Diagnostics) {
+	fail := func(format string, args ...any) (string, *GitRepo, hcl.Diagnostics) {
+		return "", nil, hcl.Diagnostics{errorAt(d.pathR, "Can't fetch repo", "repo %q: %s.", d.name, fmt.Sprintf(format, args...))}
+	}
+	if Git == nil {
+		return fail("it comes from git, which this command can't fetch")
+	}
+	g := &GitRepo{URL: d.git, Rev: d.rev}
+	l, locked := w.repoLocks[d.name]
+	locked = locked && l.URL == g.URL && l.Rev == g.Rev
+	switch {
+	case ValidCommit(d.rev):
+		g.Commit = d.rev
+	case locked && !UpgradeRepos:
+		g.Commit = l.Commit
+	default:
+		rev := g.Rev
+		if rev == "" {
+			rev = "HEAD"
+		}
+		c, err := Git.Resolve(g.URL, rev)
+		if err != nil {
+			return fail("%v", err)
+		}
+		g.Commit = c
+	}
+	dir, sum, err := Git.Checkout(g.URL, g.Commit)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if locked && l.Commit == g.Commit && l.SHA256 != "" && l.SHA256 != sum {
+		return fail("the files of commit %s have the sha256 %s, and %s says %s; if that's right, remove its entry there", g.Commit, sum, LockFile, l.SHA256)
+	}
+	g.SHA256 = sum
+	if !locked || l != *g {
+		w.lockStale = true
+	}
+	return dir, g, nil
 }
 
 func (w *Workspace) readRule(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) (*Rule, hcl.Diagnostics) {
@@ -473,6 +602,13 @@ func (w *Workspace) addRepo(d repoDecl) (*Repo, hcl.Diagnostics) {
 		return nil, hcl.Diagnostics{errorAt(d.rng, "Duplicate repo", "repo %q is already declared at %s.", d.name, where(prev.Range))}
 	}
 	dir := filepath.FromSlash(d.path)
+	var git *GitRepo
+	if d.git != "" {
+		var diags hcl.Diagnostics
+		if dir, git, diags = w.gitDir(d); diags.HasErrors() {
+			return nil, diags
+		}
+	}
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(w.Root, dir)
 	}
@@ -489,7 +625,7 @@ func (w *Workspace) addRepo(d repoDecl) (*Repo, hcl.Diagnostics) {
 			return nil, hcl.Diagnostics{errorAt(d.pathR, "Duplicate repo", "repo %q is the same directory as %s.", d.name, what)}
 		}
 	}
-	r := &Repo{Name: d.name, Dir: abs, Range: d.rng}
+	r := &Repo{Name: d.name, Dir: abs, Range: d.rng, Git: git}
 	_, diags := w.readConfig(r, false)
 	return r, diags
 }

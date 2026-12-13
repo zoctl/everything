@@ -7,6 +7,8 @@ everything rdeps   [-o label|kind|json] [-depth n] patterns
 everything path    from to
 everything graph   [-o dot|json] [patterns]
 everything gen     [-check] [dirs]
+everything fmt     [-check] [paths]
+everything repo    [add name path|url [-rev r]]
 everything fetch   patterns
 everything build   [-j n] [-k] [-sandbox=false] patterns
 everything test    [-j n] [-k] [-sandbox=false] patterns
@@ -26,7 +28,11 @@ targets with their files, refs, command and the line that defines them.
 `build` would first, and prints each toolchain's directory. `init`
 writes an `everything.hcl` as a new repo gets one. `lock` picks what
 every toolchain needs into `everything.hcl.lock` and prints their
-versions ([toolchains.md](toolchains.md)). `build`, `test` and `clean`
+versions ([toolchains.md](toolchains.md)). `fmt` formats `everything.hcl` and `BUILD.hcl`
+files as HCL's own formatter does, the main repo's without paths, and
+prints the ones it changes; `-check` changes nothing and exits 1 if any
+would. `repo` lists the workspace's repos and `repo add` adds one
+([workspace.md](workspace.md)). `build`, `test` and `clean`
 are in [actions.md](actions.md), `gen` in [go.md](go.md), `gc` in
 [cache.md](cache.md). Patterns are in [workspace.md](workspace.md).
 

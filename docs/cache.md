@@ -3,8 +3,10 @@
 The cache is `$EVERYTHING_CACHE`, else `everything` in the user cache
 directory, shared by every workspace. It holds blobs (`cas/`), action
 results (`ac/`), unpacked toolchains (`toolchains/`) and their caches
-(`caches/`, `GOCACHE` for go), the Go module cache (`gomod/`) and each
-workspace's scan of its Go files (`scan/`), and a `CACHEDIR.TAG`, so
+(`caches/`, `GOCACHE` for go), toolchain archives a remote worker was
+sent (`archives/`), repos fetched from git (`repos/`), the Go module
+cache (`gomod/`) and each workspace's scan of its Go files (`scan/`),
+and a `CACHEDIR.TAG`, so
 backup tools that know it leave it out, and so does the loader when the
 cache is in a workspace.
 
@@ -13,7 +15,8 @@ toolchains, their caches and the module cache), and `build`, `test`,
 `fetch` and `lock` trim the cache at most once an hour: first what
 hasn't been used in its age limit, then the least recently used until
 it fits its size limit, a blob, an action result, a scan, or a whole
-toolchain, its caches or the module cache at a time. What was used in
+toolchain, its caches, an archive, a repo's commit or the module cache
+at a time. What was used in
 the last hour stays at any limit, since a build running beside it may
 still need it, and what dead builds left in `tmp/` and `sandbox/` goes
 after a day. Nothing breaks when an entry goes: an action whose results

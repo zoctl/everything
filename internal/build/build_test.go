@@ -267,7 +267,7 @@ func TestErrors(t *testing.T) {
   url     = "https://example.com/node.tar.gz"
 }`}, []string{`toolchain "node" needs an exact version`}},
 		{"bad go constraint", map[string]string{"everything.hcl": `toolchain "go" { version = "~> 1" }`}, []string{`needs a minor version`}},
-		{"bad lock", map[string]string{"everything.hcl": `toolchain "go" {}`, "everything.hcl.lock": `go "x" {}`}, []string{`toolchain "name" { version, sha256 } blocks only`}},
+		{"bad lock", map[string]string{"everything.hcl": `toolchain "go" {}`, "everything.hcl.lock": `go "x" {}`}, []string{`toolchain "name" { version, sha256 } and repo "name" { git, rev, commit, sha256 } blocks only`}},
 		{"toolchain without url", map[string]string{"everything.hcl": `toolchain "node" { sha256 = {} }`}, []string{`toolchain "node" needs a url`}},
 		{"bad sha256", map[string]string{"everything.hcl": `toolchain "go" {
   version = "1"

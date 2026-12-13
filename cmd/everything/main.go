@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 
 	"github.com/zoctl/everything/internal/build"
+	"github.com/zoctl/everything/internal/fetch"
 	"github.com/zoctl/everything/internal/gen"
 	"github.com/zoctl/everything/internal/graph"
 	"github.com/zoctl/everything/internal/label"
@@ -34,6 +35,8 @@ Commands:
   path      print the shortest dependency chain from one target to another
   graph     print the patterns' targets and everything they depend on
   gen       write the inferred Go targets into BUILD.hcl files
+  fmt       format everything.hcl and BUILD.hcl files
+  repo      list the workspace's repos, or add one
   fetch     fetch the toolchains and Go modules the patterns' targets need
   build     run the actions the patterns' targets need, from the cache when it can
   test      build, then run the patterns' tests
@@ -105,6 +108,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *workspace != "" {
 		a.workspace = abs(cwd, *workspace)
 	}
+	if dir, err := cacheDir(); err == nil {
+		build.Git = &fetch.Git{Dir: dir, Log: func(format string, args ...any) {
+			fmt.Fprintf(stderr, format+"\n", args...)
+		}}
+	}
 	cmd, rest := fs.Arg(0), fs.Args()[1:]
 	switch cmd {
 	case "targets":
@@ -133,6 +141,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return a.init(rest)
 	case "lock":
 		return a.lock(rest)
+	case "fmt":
+		return a.fmt(rest)
+	case "repo":
+		return a.repo(rest)
 	case "version":
 		fmt.Fprintln(stdout, "everything", version)
 		return 0

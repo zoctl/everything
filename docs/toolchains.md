@@ -62,7 +62,10 @@ something; keep it in version control, so every machine builds with the
 same archives. An entry the block no longer allows (its version
 changed) is picked again. An archive that no longer matches its locked
 sum is refused; `everything lock -upgrade` picks everything again: the
-newest go versions allowed, other archives summed again. A sum taken
+newest go versions allowed, other archives summed again. It also holds
+the commit and files' sha256 of each repo fetched from git
+([workspace.md](workspace.md)).
+A sum taken
 from a download is only as good as that download, so for an archive
 whose publisher lists sums, `sha256` in the block checks it against
 those instead.

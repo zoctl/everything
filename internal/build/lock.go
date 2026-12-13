@@ -20,7 +20,8 @@ import (
 const LockFile = "everything.hcl.lock"
 
 const lockHeader = `# What everything picked for the toolchains in everything.hcl that don't
-# give their own sha256. everything writes it; keep it in version control.
+# give their own sha256, and for its git repos, the commit and the
+# sha256 of its files. everything writes it; keep it in version control.
 
 `
 
@@ -45,9 +46,35 @@ func (w *Workspace) readLock() hcl.Diagnostics {
 		diags = append(diags, unsupportedAttr(a, LockFile))
 	}
 	ctx := &hcl.EvalContext{}
+	w.repoLocks = map[string]GitRepo{}
 	for _, b := range body.Blocks {
+		if b.Type == "repo" && len(b.Labels) == 1 {
+			var g GitRepo
+			for _, a := range sortedAttrs(b.Body) {
+				var ds hcl.Diagnostics
+				switch a.Name {
+				case "git":
+					g.URL, ds = evalString(a, ctx)
+				case "rev":
+					g.Rev, ds = evalString(a, ctx)
+				case "commit":
+					g.Commit, ds = evalString(a, ctx)
+				case "sha256":
+					g.SHA256, ds = evalString(a, ctx)
+				default:
+					ds = hcl.Diagnostics{unsupportedAttr(a, "A lock entry")}
+				}
+				diags = append(diags, ds...)
+			}
+			if !ValidCommit(g.Commit) {
+				diags = append(diags, errorAt(b.DefRange(), "Invalid lock entry", "repo %q has no commit of 40 hex digits.", b.Labels[0]))
+				continue
+			}
+			w.repoLocks[b.Labels[0]] = g
+			continue
+		}
 		if b.Type != "toolchain" || len(b.Labels) != 1 {
-			diags = append(diags, errorAt(b.DefRange(), "Invalid lock entry", "%s holds toolchain \"name\" { version, sha256 } blocks only.", LockFile))
+			diags = append(diags, errorAt(b.DefRange(), "Invalid lock entry", "%s holds toolchain \"name\" { version, sha256 } and repo \"name\" { git, rev, commit, sha256 } blocks only.", LockFile))
 			continue
 		}
 		var version string
@@ -108,8 +135,8 @@ func (w *Workspace) WriteLock() (bool, error) {
 	return true, os.Rename(tmp.Name(), file)
 }
 
-// lockFile returns the lock file's contents, nil when no toolchain needs
-// an entry.
+// lockFile returns the lock file's contents, nil when no toolchain or
+// repo needs an entry.
 func (w *Workspace) lockFile() []byte {
 	var names []string
 	for n, tc := range w.Toolchains {
@@ -117,15 +144,34 @@ func (w *Workspace) lockFile() []byte {
 			names = append(names, n)
 		}
 	}
-	if len(names) == 0 {
+	var repos []*Repo
+	for _, r := range w.Repos {
+		if r.Git != nil {
+			repos = append(repos, r)
+		}
+	}
+	if len(names)+len(repos) == 0 {
 		return nil
 	}
 	sort.Strings(names)
+	sort.Slice(repos, func(i, j int) bool { return repos[i].Name < repos[j].Name })
 	f := hclwrite.NewEmptyFile()
 	body := f.Body()
+	for i, r := range repos {
+		if i > 0 {
+			body.AppendNewline()
+		}
+		b := body.AppendNewBlock("repo", []string{r.Name}).Body()
+		b.SetAttributeValue("git", cty.StringVal(r.Git.URL))
+		if r.Git.Rev != "" {
+			b.SetAttributeValue("rev", cty.StringVal(r.Git.Rev))
+		}
+		b.SetAttributeValue("commit", cty.StringVal(r.Git.Commit))
+		b.SetAttributeValue("sha256", cty.StringVal(r.Git.SHA256))
+	}
 	for i, n := range names {
 		tc := w.Toolchains[n]
-		if i > 0 {
+		if i > 0 || len(repos) > 0 {
 			body.AppendNewline()
 		}
 		b := body.AppendNewBlock("toolchain", []string{n}).Body()

@@ -42,6 +42,11 @@ repo "shared" {
   path = "../shared"            # relative to this file, or absolute
 }
 
+repo "proto" {
+  git = "https://example.com/acme/proto.git"
+  rev = "v1.4.0"                # a tag, a branch or a commit; pinned in the lock
+}
+
 toolchain "go" {
   version = "~> 1.27.0"        # the newest 1.27.x; sums in the lock
 }
@@ -65,6 +70,53 @@ reads the same whether it's the workspace or a dependency of one. A
 `tools`, `toolchains`, `env`, `tags` and `platform` are defaults a
 target can override, and `env` and `platform` merge, the target's keys
 winning.
+
+## Repos from git
+
+```hcl
+repo "proto" {
+  git = "https://example.com/acme/proto.git"
+  rev = "v1.4.0"
+}
+```
+
+A `repo` with `git` instead of `path` is fetched with the `git` command,
+so whatever it can clone works, with the credentials it already has.
+`rev` is a tag, a branch or a commit (all 40 hex digits), the default
+branch without one. The first load resolves it and writes the commit,
+and the sha256 of its files, in `everything.hcl.lock`:
+
+```hcl
+repo "proto" {
+  git    = "https://example.com/acme/proto.git"
+  rev    = "v1.4.0"
+  commit = "4e8f52736b1438fd8f3a61f0cc7dca005df82e40"
+  sha256 = "0d6a1c3f..."
+}
+```
+
+Every load after uses the lock's commit, so a branch or a tag moving
+changes nothing until `everything lock -upgrade` resolves it again, or
+the block's `git` or `rev` changes. Files fetched for a commit that
+don't match the lock's sha256 are refused.
+
+The files go in the cache's `repos/`, one read-only directory per
+commit and without the `.git`, fetched once. From there it's a repo
+like any other: `@proto//pkg:name`, its own `everything.hcl` for its
+rules, and Go targets inferred unless it says `infer = false`. `gen`
+never writes into one.
+
+```
+everything repo                                  # name, directory, source
+everything repo add shared ../shared             # a directory
+everything repo add proto https://example.com/acme/proto.git -rev v1.4.0
+```
+
+`repo add` writes the block, loads the workspace, and takes the block
+back out if that fails: a directory that isn't there, a rev the remote
+doesn't have.
+
+## required_version
 
 `required_version` is the versions of everything that load the repo,
 constraints split by commas: `0.5.1` (or `= 0.5.1`), `!=`, `>`, `>=`,
