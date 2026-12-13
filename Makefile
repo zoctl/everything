@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help build install test vet cross dist examples interop check clean
+.PHONY: help build install test vet cross dist examples interop pins check clean
 
 BINDIR ?= $(HOME)/.local/bin
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -16,7 +16,8 @@ help:
 		'  cross     compile for each of PLATFORMS, without cgo' \
 		'  dist      build everything for each of PLATFORMS into dist/, with checksums.txt' \
 		'  examples  load examples/, query them and test examples/go' \
-		'  check     gofmt, vet, test, cross and examples' \
+		'  pins      go.mod and examples/go name the same Go' \
+		'  check     pins, gofmt, vet, test, cross and examples' \
 		'  interop   check the remote side against grpc-go and the generated stubs' \
 		'  clean     remove bin/, build/ and dist/'
 
@@ -60,7 +61,15 @@ examples: build
 interop: build
 	sh interop/run.sh
 
-check:
+# go.mod's toolchain line sets the Go that CI and a release build with;
+# the example pins the one its actions fetch. A Go bump moves both.
+pins:
+	@want=$$(sed -n 's/^toolchain go//p' go.mod); \
+	for f in examples/go/everything.hcl examples/go/everything.hcl.lock; do \
+		grep -q "version *= *\"$$want\"" $$f || { echo "$$f doesn't pin Go $$want, go.mod's toolchain: set it there, then bin/everything -w examples/go lock -upgrade"; exit 1; }; \
+	done
+
+check: pins
 	@test -z "$$(gofmt -l $$(git ls-files -co --exclude-standard '*.go'))" || { gofmt -l $$(git ls-files -co --exclude-standard '*.go'); echo 'gofmt needed'; exit 1; }
 	$(MAKE) --no-print-directory vet test cross examples
 

@@ -23,7 +23,7 @@ jobs:
       # Ubuntu's AppArmor keeps unprivileged user namespaces from
       # mounting, which the Linux sandbox needs.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      # gofmt, vet, tests with -race, cross builds, the examples
+      # the Go pins, gofmt, vet, tests with -race, cross builds, the examples
       - run: make check
         env:
           EVERYTHING_REQUIRE_SANDBOX: "1"

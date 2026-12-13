@@ -3,7 +3,7 @@
 ```
 make build    # bin/everything
 make install  # ~/.local/bin/everything, or BINDIR=...
-make check    # gofmt, vet, race tests, cross builds, the examples
+make check    # the Go pins, gofmt, vet, race tests, cross builds, the examples
 make dist     # dist/everything-<os>-<arch> and checksums.txt
 make interop  # the remote side against grpc-go and the API's stubs
 ```
@@ -14,6 +14,16 @@ dist` as a release. Published tags never move.
 Go, with `github.com/hashicorp/hcl/v2` for the build files. The remote
 side is gRPC and protobuf written by hand on `net/http`, with no module
 for either.
+
+go.mod's `toolchain` line is the Go that CI and a release build with,
+and `examples/go/everything.hcl` pins the one its actions fetch. A new
+Go release moves both, and `make check` fails while they differ:
+
+```
+go get toolchain@go1.27.6
+# version = "1.27.6" in examples/go/everything.hcl, then:
+bin/everything -w examples/go lock -upgrade
+```
 
 ## Where the code is
 
