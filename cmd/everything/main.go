@@ -38,7 +38,7 @@ Commands:
   build     run the actions the patterns' targets need, from the cache when it can
   test      build, then run the patterns' tests
   clean     remove the workspace's .everything (and with -cache, the cache)
-  gc        trim the cache to its size limit, least recently used first
+  gc        trim the cache to its size and age limits
   init      write an everything.hcl for a repo, with the toolchains it needs
   lock      pick the toolchains' versions and sums into everything.hcl.lock
   version   print the version
@@ -53,6 +53,8 @@ Environment:
                          and modules (default the user cache directory's
                          everything)
   EVERYTHING_CACHE_SIZE  its size limit, like 10G (the default) or off
+  EVERYTHING_CACHE_AGE   how long an entry in it stays unused, like 30d
+                         (the default) or off
 
 Flags:
   -w dir   the workspace (default $EVERYTHING_WORKSPACE, else the nearest

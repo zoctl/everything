@@ -77,8 +77,7 @@ toolchain "node" {
   version = "22.12.0"
   url     = "https://nodejs.org/dist/v${version}/node-v${version}-${os}-${replace(arch, "amd64", "x64")}.tar.gz"
   strip   = "node-v${version}-${os}-${replace(arch, "amd64", "x64")}"
-  sha256  = { linux_amd64 = "..." }  # optional; the lock leaves it alone
-}
+}                               # sums in the lock
 
 rule "go_binary" {
   cmd   = "go build -o $OUT ."
@@ -110,7 +109,8 @@ A `toolchain` is an archive (`.tar.gz`, `.tar` or `.zip`) actions run
 tools from. `url` can use `${version}`, `${os}` and `${arch}` (Go's
 names: `darwin`, `linux`, `amd64`, `arm64`). `sha256` maps `os_arch` to
 the archive's sha256, and a platform without one can't build with it.
-Without `sha256` the sums go in the lock instead (below). `strip` is the directory in the archive its files are in, `path` the
+Without `sha256` the sums go in the lock instead (below). `strip` is
+the directory in the archive its files are in, `path` the
 directories under that to put on `PATH` (`["bin"]` by default), `env`
 what its actions get, and `caches` variables naming a directory each,
 shared by its actions and outside their key. The archive is fetched once
@@ -142,13 +142,18 @@ toolchain "go" {
 The lock, beside the workspace's `everything.hcl`, holds what was picked
 for its toolchains without a `sha256` of their own: go's version and
 go.dev's sums of its archives for macOS and Linux on arm64 and amd64,
-and for any other toolchain the sum of each platform's archive the first
-time it's fetched there. `build`, `test`, `fetch` and `lock` write it
-when they pick something; keep it in version control, so every machine
-builds with the same archives. An entry the block no longer allows (its
-version changed) is picked again. An archive that no longer matches its
-locked sum is refused; `everything lock -upgrade` picks everything
-again: the newest go versions allowed, other archives summed again.
+and for any other toolchain the sums of its archives for the same four,
+which `lock` downloads to sum (a platform whose `url` says 404 is left
+out). `build`, `test` and `fetch` add the sum of this platform's archive
+the first time they fetch it. All four write the lock when they pick
+something; keep it in version control, so every machine builds with the
+same archives. An entry the block no longer allows (its version
+changed) is picked again. An archive that no longer matches its locked
+sum is refused; `everything lock -upgrade` picks everything again: the
+newest go versions allowed, other archives summed again. A sum taken
+from a download is only as good as that download, so for an archive
+whose publisher lists sums, `sha256` in the block checks it against
+those instead.
 
 ### BUILD.hcl
 
@@ -353,22 +358,28 @@ anything failed. `everything clean` removes `.everything`, and `clean
 The cache holds blobs (`cas/`), action results (`ac/`), unpacked
 toolchains (`toolchains/`) and their caches (`caches/`, `GOCACHE` for
 go), the Go module cache (`gomod/`) and each workspace's scan of its Go
-files (`scan/`). Using any of them marks it used, and `build`, `test`,
-`fetch` and `lock` trim the cache to its limit, at most once an hour:
-the least recently used go first, a blob, an action result, a scan, or
-a whole toolchain, its caches or the module cache at a time. What was
-used in the last hour stays at any limit, since a build running beside
-it may still need it, and what dead builds left in `tmp/` and
-`sandbox/` goes after a day. Nothing breaks when an entry goes: an
-action whose results are gone runs again, and the rest is fetched or
-made again. go trims its own `GOCACHE` of what it hasn't used in five
-days.
+files (`scan/`). Using any of them marks it used (an action marks its
+toolchains, their caches and the module cache), and `build`, `test`,
+`fetch` and `lock` trim the cache at most once an hour: first what
+hasn't been used in its age limit, then the least recently used until
+it fits its size limit, a blob, an action result, a scan, or a whole
+toolchain, its caches or the module cache at a time. What was used in
+the last hour stays at any limit, since a build running beside it may
+still need it, and what dead builds left in `tmp/` and `sandbox/` goes
+after a day. Nothing breaks when an entry goes: an action whose results
+are gone runs again, and the rest is fetched or made again. go trims
+its own `GOCACHE` of what it hasn't used in five days.
 
-The limit is `$EVERYTHING_CACHE_SIZE`, `10G` by default (`500M`,
-`1.5GiB`, bytes, or `off`). `everything gc` trims it now: `-size` for
-another limit (`0` leaves only the last hour's), `-n` to print what
-would go, `-v` to print what went. Outs hard-linked into a workspace's
-`.everything/out` keep their blob's space until `clean` removes them.
+The size limit is `$EVERYTHING_CACHE_SIZE`, `10G` by default (`500M`,
+`1.5GiB`, bytes, or `off`), counted in the blocks the files take on
+disk. The age limit is `$EVERYTHING_CACHE_AGE`, `30d` by default
+(`12h`, `90m`, or `off`), so the toolchains an upgrade left behind go
+after a month. `everything gc` trims it now: `-size` and `-age` for
+other limits (`-size 0` leaves only the last hour's), `-n` to print
+what would go, `-v` to print what went. Outs hard-linked into a
+workspace's `.everything/out` keep their blob's space until `clean`
+removes them. The module cache goes whole, since what was downloaded
+for a `go.sum` is all there or not at all.
 
 ## Labels and patterns
 
@@ -399,7 +410,7 @@ everything fetch   patterns
 everything build   [-j n] [-k] [-sandbox=false] patterns
 everything test    [-j n] [-k] [-sandbox=false] patterns
 everything clean   [-cache]
-everything gc      [-size n] [-n] [-v]
+everything gc      [-size n] [-age d] [-n] [-v]
 everything init    [dir]
 everything lock    [-upgrade]
 ```

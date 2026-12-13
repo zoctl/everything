@@ -2,8 +2,11 @@ package fetch
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -160,9 +163,10 @@ func (f *Fetcher) LatestGo(ctx context.Context) (string, error) {
 }
 
 // Lock picks and fetches what each of the workspace's toolchains without
-// a sha256 of its own needs for this platform, and writes the lock. With
-// upgrade it forgets what the lock had first, so go versions move to the
-// newest their blocks allow and other archives are summed again.
+// a sha256 of its own needs for this platform, sums its archives for
+// LockPlatforms (go's come from go.dev's index), and writes the lock.
+// With upgrade it forgets what the lock had first, so go versions move to
+// the newest their blocks allow and other archives are summed again.
 func (f *Fetcher) Lock(ctx context.Context, w *build.Workspace, upgrade bool) error {
 	var names []string
 	for n := range w.Toolchains {
@@ -179,14 +183,81 @@ func (f *Fetcher) Lock(ctx context.Context, w *build.Workspace, upgrade bool) er
 	}
 	for _, n := range names {
 		tc := w.Toolchains[n]
-		if tc.Pinned || tc.SHA256 != "" {
+		if tc.Pinned {
 			continue
 		}
-		if _, err := f.Toolchain(ctx, tc); err != nil {
+		if tc.SHA256 == "" {
+			if _, err := f.Toolchain(ctx, tc); err != nil {
+				return err
+			}
+		}
+		if err := f.sumPlatforms(ctx, tc); err != nil {
 			return err
 		}
 	}
 	return f.writeLock(w)
+}
+
+// sumPlatforms adds the sums of tc's archives for LockPlatforms it has
+// none for yet, downloading each to sum it. A platform without one (the
+// server says 404) is left out.
+func (f *Fetcher) sumPlatforms(ctx context.Context, tc *build.Toolchain) error {
+	sums := map[string]string{}
+	byURL := map[string]string{}
+	for _, p := range LockPlatforms {
+		if tc.SHA256s[p] != "" {
+			continue
+		}
+		url, err := tc.URLFor(p)
+		if err != nil {
+			return fmt.Errorf("toolchain %q: %w", tc.Name, err)
+		}
+		sum, seen := byURL[url]
+		if !seen {
+			f.log("sum %s", url)
+			sum, err = f.sumURL(ctx, url)
+			if err != nil {
+				return fmt.Errorf("toolchain %q: %w", tc.Name, err)
+			}
+			byURL[url] = sum
+			if sum == "" {
+				f.log("toolchain %q has no archive for %s", tc.Name, p)
+			}
+		}
+		if sum != "" {
+			sums[p] = sum
+		}
+	}
+	if len(sums) == 0 {
+		return nil
+	}
+	return tc.Lock(tc.Version, sums)
+}
+
+// sumURL downloads url and returns its sha256, "" when the server has
+// no such file.
+func (f *Fetcher) sumURL(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := f.client().Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return "", nil
+	default:
+		return "", fmt.Errorf("%s: %s", url, resp.Status)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, resp.Body); err != nil {
+		return "", fmt.Errorf("%s: %w", url, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (f *Fetcher) writeLock(w *build.Workspace) error {

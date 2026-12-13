@@ -81,6 +81,18 @@ func (t *Tools) Env(tc *Toolchain) []string {
 	return env
 }
 
+// Use marks tc, its caches, and for go the module cache, used now, so gc
+// leaves them to an action that runs long after they were fetched.
+func (t *Tools) Use(tc *Toolchain) {
+	gc.Touch(tc.Dir, nil)
+	if len(tc.Caches) > 0 {
+		gc.Touch(tc.cacheDir, nil)
+	}
+	if tc.Name == "go" && t.GoModCache != "" {
+		gc.Touch(filepath.Join(t.GoModCache, ".everything"), nil)
+	}
+}
+
 // CacheDir returns the directory tc's caches go under: one per archive,
 // shared by every action using it.
 func (tc *Toolchain) CacheDir() string { return tc.cacheDir }

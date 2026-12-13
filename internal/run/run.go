@@ -346,6 +346,7 @@ func (r *runner) local(ctx context.Context, n *node, cmd *reapi.Command, files [
 	var dirs []string
 	for _, name := range n.t.Toolchains {
 		tc := r.tools.Toolchains[name]
+		r.tools.Use(tc)
 		dirs = append(dirs, tc.Dirs...)
 		spec.Readable = append(spec.Readable, tc.Dir)
 		if len(tc.Caches) > 0 {

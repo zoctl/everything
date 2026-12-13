@@ -44,18 +44,31 @@ func releases(t *testing.T, versions ...string) (string, map[string]string) {
 
 func TestLock(t *testing.T) {
 	ctx := context.Background()
-	archive := tarOf(t, tar.Header{Name: "tc/bin/tool", Mode: 0o755, Typeflag: tar.TypeReg})
-	archive.Close()
-	data, _ := os.ReadFile(archive.Name())
+	// The tool's archive for this platform and one other; the rest have
+	// none.
+	archives := t.TempDir()
+	other := "linux_amd64"
+	if build.Platform() == other {
+		other = "darwin_arm64"
+	}
+	archive := filepath.Join(archives, "tool-"+build.Platform()+".tar")
+	a := tarOf(t, tar.Header{Name: "tc/bin/tool", Mode: 0o755, Typeflag: tar.TypeReg})
+	a.Close()
+	data, _ := os.ReadFile(a.Name())
+	os.WriteFile(archive, data, 0o644)
 	s := sha256.Sum256(data)
 	toolSum := hex.EncodeToString(s[:])
+	otherData := append(data, 1)
+	os.WriteFile(filepath.Join(archives, "tool-"+other+".tar"), otherData, 0o644)
+	s = sha256.Sum256(otherData)
+	otherSum := hex.EncodeToString(s[:])
 
 	ws := t.TempDir()
 	os.WriteFile(filepath.Join(ws, build.ConfigFile), []byte(`
 toolchain "go" { version = ">= 1.25, < 1.27" }
 
 toolchain "tool" {
-  url   = "file://`+archive.Name()+`"
+  url   = "file://`+archives+`/tool-${os}_${arch}.tar"
   strip = "tc"
 }
 `), 0o644)
@@ -74,7 +87,7 @@ toolchain "tool" {
 	if g.Version != "1.26.3" || g.SHA256 != sums["1.26.3"] || len(g.SHA256s) < len(LockPlatforms) || g.SHA256s["windows_amd64"] != "" {
 		t.Errorf("go = %+v", g)
 	}
-	if tool.SHA256 != toolSum || len(tool.SHA256s) != 1 {
+	if tool.SHA256 != toolSum || tool.SHA256s[other] != otherSum || len(tool.SHA256s) != 2 {
 		t.Errorf("tool = %+v", tool)
 	}
 	if fi, err := os.Stat(filepath.Join(cache, "toolchains", toolSum, "tc", "bin", "tool")); err != nil || fi.Mode()&0o222 != 0 {
@@ -95,12 +108,12 @@ toolchain "tool" {
 	if err := f.Lock(ctx, w, true); err != nil || w.Toolchains["go"].Version != "1.26.5" || w.Toolchains["go"].SHA256 != sums["1.26.5"] {
 		t.Errorf("lock -upgrade: go %+v, %v", w.Toolchains["go"], err)
 	}
-	if w.Toolchains["tool"].SHA256 != toolSum {
-		t.Errorf("tool after -upgrade = %+v", w.Toolchains["tool"])
+	if tool := w.Toolchains["tool"]; tool.SHA256 != toolSum || tool.SHA256s[other] != otherSum || len(tool.SHA256s) != 2 {
+		t.Errorf("tool after -upgrade = %+v", tool)
 	}
 
 	// An archive that's changed since it was locked is refused.
-	os.WriteFile(archive.Name(), append(data, 0), 0o644)
+	os.WriteFile(archive, append(data, 0), 0o644)
 	w, _ = build.LoadConfig(ws)
 	_, err = (&Fetcher{Dir: t.TempDir()}).Toolchain(ctx, w.Toolchains["tool"])
 	if err == nil || !strings.Contains(err.Error(), "everything.hcl.lock says") {

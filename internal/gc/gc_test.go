@@ -68,15 +68,32 @@ func TestRun(t *testing.T) {
 		t.Errorf("no limit removes %v", got)
 	}
 	all := res.Size
+	sizes := map[string]int64{}
+	ents, _ := Entries(dir)
+	for _, e := range ents {
+		sizes[e.Path] = e.Size
+	}
+	if sizes["cas/aa/aaaa"] < 8192 || sizes["toolchains/t1"] < 20000 {
+		t.Errorf("sizes %v", sizes)
+	}
 
-	// A limit takes the least recently used first, and stops at what was
-	// used within Keep.
-	max := all - 30000
+	// An age limit takes what wasn't used in it, whatever the size.
+	res, err = Run(dir, Options{Max: -1, MaxAge: 45 * time.Hour, Keep: Keep, Now: now, DryRun: true})
+	if got := paths(res.Removed); err != nil || !slices.Equal(got, []string{"tmp/archive1", "cas/aa/aaaa"}) {
+		t.Errorf("age limit removes %v, %v", got, err)
+	}
+
+	// A size limit takes the least recently used first, and stops at what
+	// was used within Keep.
+	want := []string{"tmp/archive1", "cas/aa/aaaa", "ac/cc/cccc", "gomod"}
+	max := all
+	for _, p := range want {
+		max -= sizes[p]
+	}
 	res, err = Run(dir, Options{Max: max, Keep: Keep, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"tmp/archive1", "cas/aa/aaaa", "ac/cc/cccc", "gomod"}
 	if got := paths(res.Removed); !slices.Equal(got, want) {
 		t.Errorf("removed %v, want %v", got, want)
 	}
@@ -94,7 +111,7 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ents, _ := Entries(dir)
+	ents, _ = Entries(dir)
 	if got := paths(ents); !slices.Equal(got, []string{"cas/bb/bbbb", "sandbox/123"}) {
 		t.Errorf("left %v", got)
 	}
@@ -148,5 +165,18 @@ func TestSize(t *testing.T) {
 	}
 	if s := FormatSize(3 << 29); s != "1.5 GiB" {
 		t.Errorf("FormatSize = %q", s)
+	}
+	for s, want := range map[string]time.Duration{"30d": 30 * 24 * time.Hour, "1.5d": 36 * time.Hour, "12h": 12 * time.Hour, "off": 0} {
+		if got, err := ParseAge(s); got != want || err != nil {
+			t.Errorf("ParseAge(%q) = %v, %v", s, got, err)
+		}
+	}
+	for _, s := range []string{"", "0", "-1d", "soon"} {
+		if _, err := ParseAge(s); err == nil {
+			t.Errorf("ParseAge(%q) works", s)
+		}
+	}
+	if s := FormatAge(30 * 24 * time.Hour); s != "30d" {
+		t.Errorf("FormatAge = %q", s)
 	}
 }

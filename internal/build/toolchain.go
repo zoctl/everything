@@ -119,13 +119,37 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 // version.
 func isConstraint(v string) bool { return strings.ContainsAny(v, "<>=!~,") }
 
-func (tc *Toolchain) ctx() *hcl.EvalContext {
+func (tc *Toolchain) ctx() *hcl.EvalContext { return tc.ctxFor(runtime.GOOS, runtime.GOARCH) }
+
+func (tc *Toolchain) ctxFor(goos, goarch string) *hcl.EvalContext {
 	vars := map[string]cty.Value{
-		"os":      cty.StringVal(runtime.GOOS),
-		"arch":    cty.StringVal(runtime.GOARCH),
+		"os":      cty.StringVal(goos),
+		"arch":    cty.StringVal(goarch),
 		"version": cty.StringVal(tc.Version),
 	}
 	return &hcl.EvalContext{Variables: vars, Functions: funcs()}
+}
+
+// URLFor returns the url of tc's archive for platform, an os_arch.
+func (tc *Toolchain) URLFor(platform string) (string, error) {
+	if platform == tc.Platform {
+		return tc.URL, nil
+	}
+	goos, goarch, ok := strings.Cut(platform, "_")
+	if !ok {
+		return "", fmt.Errorf("%q isn't an os_arch", platform)
+	}
+	if a := tc.block.Body.Attributes["url"]; a != nil {
+		url, diags := evalString(a, tc.ctxFor(goos, goarch))
+		if diags.HasErrors() {
+			return "", diags
+		}
+		return url, nil
+	}
+	if tc.Name == "go" && tc.Version != "" {
+		return "https://go.dev/dl/go" + tc.Version + "." + goos + "-" + goarch + ".tar.gz", nil
+	}
+	return "", fmt.Errorf("toolchain %q has no url", tc.Name)
 }
 
 // eval evaluates the block's attributes but version, for tc.Version.

@@ -2,9 +2,10 @@
 // an entry with a size and a last use: a blob in cas/, an action result
 // in ac/, an unpacked toolchain in toolchains/, a toolchain's caches in
 // caches/, the Go module cache gomod/ as a whole, a workspace's scan in
-// scan/. Using an entry sets its mtime (Touch), and Run removes the
-// least recently used until the cache fits, but never what was used in
-// the last Keep, which a build running beside it may still need.
+// scan/. Using an entry sets its mtime (Touch), and Run removes what
+// hasn't been used in MaxAge, then the least recently used until the
+// cache fits, but never what was used in the last Keep, which a build
+// running beside it may still need.
 // Leftovers in tmp/ and sandbox/ from builds that died go after a day.
 //
 // Nothing breaks when an entry goes: an action result whose outputs are
@@ -26,6 +27,8 @@ import (
 const (
 	// DefaultMax is the cache's size limit unless one is given.
 	DefaultMax = 10 << 30
+	// DefaultMaxAge is how long an entry stays unused unless told.
+	DefaultMaxAge = 30 * 24 * time.Hour
 	// Keep is how long after its last use an entry can't be removed.
 	Keep = time.Hour
 	// Every is how often Due says it's time to run.
@@ -68,6 +71,7 @@ type Entry struct {
 // A Result is what Run found and did.
 type Result struct {
 	Max     int64
+	MaxAge  time.Duration
 	Size    int64 // before
 	Left    int64 // after
 	Removed []Entry
@@ -77,13 +81,15 @@ type Result struct {
 // Options are Run's.
 type Options struct {
 	Max    int64         // the size limit, < 0 for none
-	Keep   time.Duration // what was used this recently stays, whatever its size
+	MaxAge time.Duration // what wasn't used this recently goes, 0 for no limit
+	Keep   time.Duration // what was used this recently stays, whatever its size or age
 	DryRun bool          // remove nothing, only say what would go
 	Now    time.Time     // zero for time.Now()
 }
 
-// Run removes the least recently used entries of the cache in dir until
-// it's no bigger than opts.Max, and the leftovers of dead builds.
+// Run removes the entries of the cache in dir not used in opts.MaxAge,
+// then the least recently used until it's no bigger than opts.Max, and
+// the leftovers of dead builds.
 func Run(dir string, opts Options) (*Result, error) {
 	now := opts.Now
 	if now.IsZero() {
@@ -101,7 +107,7 @@ func Run(dir string, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := &Result{Max: opts.Max}
+	res := &Result{Max: opts.Max, MaxAge: opts.MaxAge}
 	var lru []Entry
 	for _, e := range entries {
 		res.Size += e.Size
@@ -115,11 +121,13 @@ func Run(dir string, opts Options) (*Result, error) {
 		lru = append(lru, e)
 	}
 	sort.SliceStable(lru, func(i, j int) bool { return lru[i].Used.Before(lru[j].Used) })
+	// Oldest first: once one is young enough and the cache fits, so are
+	// the rest.
 	for _, e := range lru {
-		if opts.Max < 0 || res.Size-res.Freed <= opts.Max {
-			break
-		}
-		if now.Sub(e.Used) < opts.Keep {
+		age := now.Sub(e.Used)
+		old := opts.MaxAge > 0 && age > opts.MaxAge
+		over := opts.Max >= 0 && res.Size-res.Freed > opts.Max
+		if age < opts.Keep || !old && !over {
 			break
 		}
 		res.remove(dir, e, opts.DryRun)
@@ -146,7 +154,7 @@ func Entries(dir string) ([]Entry, error) {
 		if fi.IsDir() {
 			e.Size = treeSize(filepath.Join(dir, filepath.FromSlash(rel)))
 		} else {
-			e.Size = onDisk(fi.Size())
+			e.Size = diskSize(fi)
 		}
 		out = append(out, e)
 	}
@@ -191,22 +199,26 @@ type withTime struct {
 
 func (w withTime) ModTime() time.Time { return w.t }
 
-// onDisk rounds a file's size up to 4 KiB blocks, about what it takes.
-func onDisk(n int64) int64 { return (n + 4095) &^ 4095 }
-
+// treeSize adds up what dir and everything in it take on disk, a file
+// with more than one link in dir once.
 func treeSize(dir string) int64 {
 	var n int64
+	seen := map[[2]uint64]bool{}
 	filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if fi, err := d.Info(); err == nil {
-			if d.IsDir() {
-				n += 4096
-			} else {
-				n += onDisk(fi.Size())
-			}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
 		}
+		if id, ok := linkID(fi); ok {
+			if seen[id] {
+				return nil
+			}
+			seen[id] = true
+		}
+		n += diskSize(fi)
 		return nil
 	})
 	return n
@@ -288,6 +300,38 @@ func ParseSize(s string) (int64, error) {
 	return int64(f * float64(mult)), nil
 }
 
+// ParseAge reads an age like 30d, 12h or 90m, or "off" for no limit (0).
+func ParseAge(s string) (time.Duration, error) {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if t == "off" || t == "none" {
+		return 0, nil
+	}
+	var d time.Duration
+	var err error
+	if days, ok := strings.CutSuffix(t, "d"); ok {
+		var f float64
+		f, err = strconv.ParseFloat(days, 64)
+		d = time.Duration(f * float64(24*time.Hour))
+	} else {
+		d, err = time.ParseDuration(t)
+	}
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%q isn't an age like 30d, 12h or off", s)
+	}
+	return d, nil
+}
+
+// FormatAge prints d in days when it's whole days.
+func FormatAge(d time.Duration) string {
+	switch {
+	case d <= 0:
+		return "no limit"
+	case d%(24*time.Hour) == 0:
+		return strconv.FormatInt(int64(d/(24*time.Hour)), 10) + "d"
+	}
+	return d.String()
+}
+
 // FormatSize prints n in the largest unit it has at least one of.
 func FormatSize(n int64) string {
 	if n < 0 {
@@ -304,3 +348,7 @@ func FormatSize(n int64) string {
 	}
 	return fmt.Sprintf("%.1f %s", f, units[u])
 }
+
+// onDisk rounds a file's size up to 4 KiB blocks, about what it takes
+// where the file system won't say.
+func onDisk(n int64) int64 { return (n + 4095) &^ 4095 }

@@ -344,7 +344,7 @@ test "late" {
 		t.Errorf("no gc after build: %v", err)
 	}
 	out, errs, code = everything(t, "gc", "-n", "-size", "0")
-	if code != 0 || !strings.Contains(out, "limit 0 B; would remove 0 entries") || !strings.Contains(out, "used in the last hour") {
+	if code != 0 || !strings.Contains(out, "limit 0 B, unused 30d; would remove 0 entries") || !strings.Contains(out, "used in the last hour") {
 		t.Errorf("gc -n -size 0 = %d %q, stderr %q", code, out, errs)
 	}
 	t.Setenv("EVERYTHING_CACHE_SIZE", "lots")
@@ -352,6 +352,9 @@ test "late" {
 		t.Errorf("gc with a bad EVERYTHING_CACHE_SIZE = %d, stderr %q", code, errs)
 	}
 	t.Setenv("EVERYTHING_CACHE_SIZE", "")
+	if _, errs, code := everything(t, "gc", "-age", "soon"); code != 1 || !strings.Contains(errs, "isn't an age") {
+		t.Errorf("gc -age soon = %d, stderr %q", code, errs)
+	}
 	if _, _, code := everything(t, "-C", ws, "clean", "-cache"); code != 0 {
 		t.Errorf("clean -cache = %d", code)
 	}
