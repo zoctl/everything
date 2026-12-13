@@ -13,18 +13,20 @@ share and hands actions to workers, over Bazel's Remote Execution API.
 
 ## Install
 
-From a release (linux and darwin, amd64 and arm64), checked against its
-`checksums.txt`, into `~/.local/bin` or `EVERYTHING_INSTALL_DIR`:
+Each [release](https://github.com/zoctl/everything/releases) has
+everything for Linux and macOS (arm64, amd64), with `checksums.txt`.
+`install.sh` fetches the latest for this machine, checks it against
+`checksums.txt` and puts it in `~/.local/bin`:
 
-```
-gh api repos/zoctl/everything/contents/install.sh -H 'Accept: application/vnd.github.raw' > install.sh
-sh install.sh                          # the latest
-EVERYTHING_VERSION=v0.1.0 sh install.sh
+```sh
+curl -fsSLO https://raw.githubusercontent.com/zoctl/everything/main/install.sh
+sh install.sh   # EVERYTHING_VERSION=v0.1.0 for another, EVERYTHING_INSTALL_DIR=... elsewhere
 ```
 
-The repository is private for now, so the script downloads with `gh`
-signed in to an account that can read it. From a checkout, `make
-install`.
+Where there's no binary it builds the same tag with Go. The checksums
+come from the same release, so they catch a bad download, not a
+tampered release. In a clone, `make install` (`BINDIR=...` to change
+where).
 
 ## A first build
 
