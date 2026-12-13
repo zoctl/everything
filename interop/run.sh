@@ -151,6 +151,47 @@ if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -da
 	want "a certificate nobody vouches for: a warning" "building without it" "$out"
 	out=$(ev c7 build -remote-exec grpc://localhost:18984 //a:loud)
 	want "grpc:// to a TLS server: an error" "UNAVAILABLE" "$out"
+	unset EVERYTHING_REMOTE_TOKEN_FILE
+
+	echo "=== users and client certificates"
+	# An authority of its own for the clients: a build and a worker by
+	# their certificates, and a reader by a token.
+	issue() { # name
+		openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$1" -keyout "$T/$1.key" -out "$T/$1.csr" > /dev/null 2>&1 &&
+			openssl x509 -req -in "$T/$1.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial -days 2 -out "$T/$1.pem" > /dev/null 2>&1
+	}
+	if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=clients" \
+		-addext "basicConstraints=critical,CA:TRUE" -keyout "$T/ca.key" -out "$T/ca.pem" > /dev/null 2>&1 && issue builder && issue runner && issue stranger; then
+		printf 'builder write  cert\nrunner  worker cert\n' > "$T/users"
+		reader=$("$EV" token -users "$T/users" -role read ci 2> /dev/null)
+		"$EV" serve -listen 127.0.0.1:18985 -dir "$T/mtls-server" -users "$T/users" -tls-cert "$T/cert.pem" -tls-key "$T/key.pem" -tls-client-ca "$T/ca.pem" > "$T/mtls-serve.log" 2>&1 &
+		PIDS="$PIDS $!"
+		sleep 1
+		"$EV" worker -dir "$T/mtls-worker" -j 2 -ca "$T/cert.pem" -cert "$T/runner.pem" -key "$T/runner.key" grpcs://localhost:18985 > "$T/mtls-worker.log" 2>&1 &
+		PIDS="$PIDS $!"
+		sleep 1
+		out=$(CA=$T/cert.pem CERT=$T/builder.pem KEY=$T/builder.key OSFAMILY=$OS "$I" client localhost:18985 2>&1)
+		want "grpc-go client with a certificate" "PASS client" "$out"
+		out=$(CA=$T/cert.pem OSFAMILY=$OS "$I" client localhost:18985 2>&1)
+		want "grpc-go client without one: no connection" "Unavailable" "$out"
+		out=$(CA=$T/cert.pem CERT=$T/stranger.pem KEY=$T/stranger.key "$I" client localhost:18985 2>&1)
+		want "a certificate that's no user's: Unauthenticated" "Unauthenticated" "$out"
+		out=$(CA=$T/cert.pem CERT=$T/runner.pem KEY=$T/runner.key "$I" client localhost:18985 2>&1)
+		want "the worker's certificate: no action cache updates" "FAIL capabilities: action cache updates" "$out"
+		out=$(CA=$T/cert.pem CERT=$T/stranger.pem KEY=$T/stranger.key TOKEN=$reader "$I" client localhost:18985 2>&1)
+		want "a reader's token: no action cache updates" "FAIL capabilities: action cache updates" "$out"
+		export EVERYTHING_REMOTE_CA=$T/cert.pem
+		out=$(EVERYTHING_REMOTE_CERT=$T/builder.pem EVERYTHING_REMOTE_KEY=$T/builder.key ev c8 test -remote-exec grpcs://localhost:18985 //a:check //a:joined)
+		want "everything with a certificate" "4 actions: 4 ran, 0 cached; 1 test: 1 passed; 5 remote" "$out"
+		out=$(EVERYTHING_REMOTE_CERT=$T/stranger.pem EVERYTHING_REMOTE_KEY=$T/stranger.key EVERYTHING_REMOTE_TOKEN=$reader ev c9 test -remote-cache grpcs://localhost:18985 //a:check //a:joined)
+		want "everything as a reader: from the cache" "4 actions: 0 ran, 4 cached; 1 test: 1 passed; 5 remote" "$out"
+		out=$(ev c10 build -remote-exec grpcs://localhost:18985 //a:loud)
+		want "everything without a certificate: an error" "UNAVAILABLE" "$out"
+		unset EVERYTHING_REMOTE_CA
+		want "the server's log names the worker's user" "as runner" "$(cat "$T/mtls-serve.log")"
+	else
+		echo "skip no openssl that signs a certificate"
+	fi
 else
 	echo "skip no openssl that makes a certificate"
 fi

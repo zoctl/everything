@@ -268,7 +268,7 @@ func TestErrors(t *testing.T) {
   cache = "grpc://a:1"
   exec  = "grpc://b:1"
 }`}, []string{"cache and exec name two servers"}},
-		{"remote with an unknown argument", map[string]string{"everything.hcl": `remote { token = "x" }`}, []string{"A remote block takes cache, exec, upload, ca and token_file, not token"}},
+		{"remote with an unknown argument", map[string]string{"everything.hcl": `remote { token = "x" }`}, []string{"A remote block takes cache, exec, upload, ca, token_file, cert and key, not token"}},
 		{"two remote blocks", map[string]string{"everything.hcl": "remote {}\nremote {}\n"}, []string{"Duplicate remote block"}},
 		{"constraint on another toolchain", map[string]string{"everything.hcl": `toolchain "node" {
   version = "~> 22.0"
@@ -332,6 +332,8 @@ func TestRemoteBlock(t *testing.T) {
   upload     = false
   ca         = "certs/ca.pem"
   token_file = "/run/secrets/token"
+  cert       = "certs/me.pem"
+  key        = "~/keys/me.key"
 }
 repo "lib" {
   path = "lib"
@@ -340,13 +342,15 @@ repo "lib" {
 		// A repo's own remote block is for its use as a workspace.
 		"lib/everything.hcl": `remote { cache = "grpc://elsewhere:1" }`,
 	})
+	t.Setenv("HOME", "/home/me")
 	w := load(t, dir)
 	r := w.Remote
 	if r == nil {
 		t.Fatal("no remote")
 	}
 	if r.Exec != "grpcs://build.example.com:8980/main" || r.Cache != "" || !r.NoUpload ||
-		r.CA != filepath.Join(w.Root, "certs", "ca.pem") || r.TokenFile != "/run/secrets/token" {
+		r.CA != filepath.Join(w.Root, "certs", "ca.pem") || r.TokenFile != "/run/secrets/token" ||
+		r.Cert != filepath.Join(w.Root, "certs", "me.pem") || r.Key != filepath.Join("/home/me", "keys", "me.key") {
 		t.Errorf("remote = %+v", r)
 	}
 	if w := load(t, writeTree(t, map[string]string{"everything.hcl": ""})); w.Remote != nil {

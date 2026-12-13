@@ -3,13 +3,11 @@ package rpc
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -29,6 +27,9 @@ type Options struct {
 	// CA is a file of PEM certificates to trust instead of the system's,
 	// for a grpcs server with a certificate of its own.
 	CA string
+	// Cert and Key are the files of a certificate and its key, for a
+	// grpcs server that wants one from its clients.
+	Cert, Key string
 }
 
 // Dial returns a Client for target: grpc://host:port in plaintext,
@@ -41,6 +42,9 @@ func Dial(target string, o Options) (*Client, error) {
 	if u.Host == "" || (u.Path != "" && u.Path != "/") {
 		return nil, fmt.Errorf("%s isn't grpc://host:port or grpcs://host:port", target)
 	}
+	if (o.Cert == "") != (o.Key == "") {
+		return nil, errors.New("a client certificate and its key go together")
+	}
 	c := &Client{token: o.Token}
 	tr := &http.Transport{HTTP2: pings, Proxy: http.ProxyFromEnvironment}
 	switch u.Scheme {
@@ -50,17 +54,22 @@ func Dial(target string, o Options) (*Client, error) {
 	case "grpcs":
 		c.base = "https://" + u.Host
 		tr.Protocols = protocols(true)
+		cfg := &tls.Config{}
 		if o.CA != "" {
-			pem, err := os.ReadFile(o.CA)
+			cas, err := pool(o.CA)
 			if err != nil {
 				return nil, err
 			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(pem) {
-				return nil, fmt.Errorf("%s holds no PEM certificate", o.CA)
-			}
-			tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+			cfg.RootCAs = cas
 		}
+		if o.Cert != "" {
+			pair, err := tls.LoadX509KeyPair(o.Cert, o.Key)
+			if err != nil {
+				return nil, fmt.Errorf("the client certificate: %w", err)
+			}
+			cfg.Certificates = []tls.Certificate{pair}
+		}
+		tr.TLSClientConfig = cfg
 	default:
 		return nil, fmt.Errorf("%s isn't grpc://host:port or grpcs://host:port", target)
 	}

@@ -176,17 +176,48 @@ func TestCalls(t *testing.T) {
 	}
 }
 
-func TestToken(t *testing.T) {
-	s := &Server{Token: "s3cret"}
-	s.Unary("/t.T/Echo", func(ctx context.Context, req []byte) ([]byte, error) { return req, nil })
+func TestAuth(t *testing.T) {
+	type who struct{}
+	s := &Server{Auth: func(ctx context.Context, method string, c Caller) (context.Context, error) {
+		switch {
+		case c.Cert != nil:
+			return nil, errors.New("a certificate without TLS")
+		case c.Token != "s3cret":
+			return nil, Errorf(Unauthenticated, "no")
+		case method == "/t.T/Closed":
+			return nil, Errorf(PermissionDenied, "not that one")
+		}
+		return context.WithValue(ctx, who{}, "them"), nil
+	}}
+	echo := func(ctx context.Context, req []byte) ([]byte, error) {
+		name, _ := ctx.Value(who{}).(string)
+		return append(req, name...), nil
+	}
+	s.Unary("/t.T/Echo", echo)
+	s.Unary("/t.T/Closed", echo)
 	addr := serve(t, s)
-	for token, want := range map[string]int{"": Unauthenticated, "wrong": Unauthenticated, "s3cret": OK} {
-		c, err := Dial(addr, Options{Token: token})
+	for _, tt := range []struct {
+		token, method string
+		want          int
+	}{
+		{"", "/t.T/Echo", Unauthenticated},
+		{"wrong", "/t.T/Echo", Unauthenticated},
+		{"s3cret", "/t.T/Echo", OK},
+		{"s3cret", "/t.T/Closed", PermissionDenied},
+		// Who isn't let in doesn't learn what's here.
+		{"wrong", "/t.T/Nothing", Unauthenticated},
+		{"s3cret", "/t.T/Nothing", Unimplemented},
+	} {
+		c, err := Dial(addr, Options{Token: tt.token})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.Unary(context.Background(), "/t.T/Echo", []byte("x")); Code(err) != want {
-			t.Errorf("token %q: %v, want %s", token, err, CodeName(want))
+		got, err := c.Unary(context.Background(), tt.method, []byte("x"))
+		if Code(err) != tt.want {
+			t.Errorf("token %q, %s: %v, want %s", tt.token, tt.method, err, CodeName(tt.want))
+		}
+		if err == nil && string(got) != "xthem" {
+			t.Errorf("the handler's context: %q", got)
 		}
 		c.Close()
 	}

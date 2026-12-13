@@ -41,7 +41,9 @@ internal/cas       the local cache's blobs and action results
 internal/gc        trimming the cache
 internal/sandbox   sandbox-exec on macOS, namespaces on Linux
 internal/reapi     the Remote Execution API's messages and digests
-internal/rpc       gRPC over net/http: framing, status, tokens, TLS
+internal/rpc       gRPC over net/http: framing, status, TLS
+internal/auth      who may call a server: its token, users, certificates
+internal/zstd      zstd, for compressed blobs: Go's decoder and an encoder
 internal/remote    the client of a remote server
 internal/server    serve: the store, the action cache, the queue of actions
 internal/worker    worker: runs the actions a server hands out
@@ -53,7 +55,8 @@ and skip where the sandbox or a listening socket isn't allowed.
 `EVERYTHING_REQUIRE_SANDBOX=1 make check` fails instead of skipping.
 `make interop` checks the wire against grpc-go and the stubs generated
 from the API's `.proto` files: their client against `serve` with a
-worker, `build` against their server, and both over TLS. `interop/` is a
+worker, `build` against their server, both over TLS, and with users and
+client certificates. `interop/` is a
 module of its own, so neither becomes a dependency, and it isn't part of
 `make check`: run it after a change to `internal/rpc`, `internal/reapi`
 or what the server and the client say to each other.

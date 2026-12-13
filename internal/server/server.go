@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zoctl/everything/internal/auth"
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/reapi"
@@ -32,6 +33,9 @@ type Options struct {
 	// NoWorkerWait is how long an action waits for a worker that could
 	// run it to connect before it fails, 0 for 30 seconds.
 	NoWorkerWait time.Duration
+	// Auth is who may call and what each may do, nil for anyone and
+	// anything.
+	Auth *auth.Policy
 	// Log hears what the server does, one line at a time.
 	Log func(format string, args ...any)
 }
@@ -69,6 +73,9 @@ func New(store *cas.Store, opts Options) *Server {
 		wake:    make(chan struct{}),
 	}
 	r := s.rpc
+	if !opts.Auth.Open() {
+		r.Auth = s.authorize
+	}
 	r.Unary(reapi.MethodGetCapabilities, s.capabilities)
 	r.Unary(reapi.MethodFindMissingBlobs, s.findMissing)
 	r.Unary(reapi.MethodBatchUpdateBlobs, s.batchUpdate)
@@ -85,9 +92,42 @@ func New(store *cas.Store, opts Options) *Server {
 	return s
 }
 
-// RPC is the gRPC server holding the methods, to set its token and
-// serve it.
+// RPC is the gRPC server holding the methods, to serve it.
 func (s *Server) RPC() *rpc.Server { return s.rpc }
+
+// needs is the role a call of each method takes. The rest take none
+// beyond being let in.
+var needs = map[string]auth.Role{
+	reapi.MethodBatchUpdateBlobs:   auth.Write,
+	reapi.MethodWrite:              auth.Write,
+	reapi.MethodQueryWriteStatus:   auth.Write,
+	reapi.MethodUpdateActionResult: auth.Write,
+	reapi.MethodExecute:            auth.Write,
+	reapi.MethodWaitExecution:      auth.Write,
+	reapi.MethodWork:               auth.Work,
+}
+
+// blobWrites are the methods a worker needs besides its own, to send
+// what an action made.
+var blobWrites = map[string]bool{
+	reapi.MethodBatchUpdateBlobs: true,
+	reapi.MethodWrite:            true,
+	reapi.MethodQueryWriteStatus: true,
+}
+
+// authorize lets a call through if its caller is known and may make
+// it, and puts who that is in the call's context.
+func (s *Server) authorize(ctx context.Context, method string, c rpc.Caller) (context.Context, error) {
+	u, err := s.opts.Auth.User(c.Token, c.Cert)
+	if err != nil {
+		return nil, rpc.Errorf(rpc.Unauthenticated, "%v", err)
+	}
+	need, ok := needs[method]
+	if ok && !u.May(need) && !(blobWrites[method] && u.May(auth.Work)) {
+		return nil, rpc.Errorf(rpc.PermissionDenied, "%s can't call that here: it takes the %s role", u, need)
+	}
+	return auth.With(ctx, u), nil
+}
 
 func (s *Server) log(format string, args ...any) {
 	if s.opts.Log != nil {
@@ -231,8 +271,11 @@ func (s *Server) capabilities(ctx context.Context, req []byte) ([]byte, error) {
 	if err := checkInstance(instance); err != nil {
 		return nil, err
 	}
+	// What this caller can do: a build with a token that only reads
+	// then knows not to send what it makes.
+	write := auth.From(ctx).May(auth.Write)
 	return (&reapi.Capabilities{
-		Exec: true, UpdateActions: true, MaxBatch: maxBatch,
+		Exec: write, UpdateActions: write, MaxBatch: maxBatch,
 		Functions: []byte{reapi.SHA256, reapi.SHA384, reapi.SHA512}, Zstd: true,
 	}).Marshal(), nil
 }

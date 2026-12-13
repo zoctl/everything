@@ -131,7 +131,11 @@ type Remote struct {
 	// the server, and the token to bring it.
 	CA        string
 	TokenFile string
-	Range     hcl.Range
+	// Cert and Key are files, absolute: the certificate to bring a
+	// server that wants one, and its key.
+	Cert  string
+	Key   string
+	Range hcl.Range
 }
 
 // Lang reports whether targets are worked out for a language in r.
@@ -536,12 +540,18 @@ func readRemoteBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, dir string) (*Rem
 		case "token_file":
 			rem.TokenFile, ds = evalString(a, ctx)
 			rem.TokenFile = file(rem.TokenFile)
+		case "cert":
+			rem.Cert, ds = evalString(a, ctx)
+			rem.Cert = file(rem.Cert)
+		case "key":
+			rem.Key, ds = evalString(a, ctx)
+			rem.Key = file(rem.Key)
 		case "upload":
 			var on bool
 			on, ds = evalBool(a, ctx)
 			rem.NoUpload = !on && !ds.HasErrors()
 		default:
-			ds = hcl.Diagnostics{errorAt(a.NameRange, "Unsupported argument", "A remote block takes cache, exec, upload, ca and token_file, not %s.", a.Name)}
+			ds = hcl.Diagnostics{errorAt(a.NameRange, "Unsupported argument", "A remote block takes cache, exec, upload, ca, token_file, cert and key, not %s.", a.Name)}
 		}
 		diags = append(diags, ds...)
 	}

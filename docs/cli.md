@@ -16,8 +16,9 @@ everything clean   [-cache]
 everything gc      [-size n] [-age d] [-n] [-v]
 everything init    [dir]
 everything lock    [-upgrade]
-everything serve   [-listen addr] [-dir dir] [-token-file file] [-tls-cert file -tls-key file]
-everything worker  [-j n] [-platform k=v,...] [-token-file file] [-ca file] grpc://host:port
+everything serve   [-listen addr] [-dir dir] [-token-file file] [-users file] [-tls-cert file -tls-key file [-tls-client-ca file]]
+everything worker  [-j n] [-platform k=v,...] [-token-file file] [-ca file] [-cert file -key file] grpc://host:port
+everything token   [-role roles] [-users file] name
 ```
 
 `deps` lists what the targets need, directly or not; `rdeps` what needs
@@ -37,8 +38,8 @@ would. `repo` lists the workspace's repos and `repo add` adds one
 ([workspace.md](workspace.md)). `build`, `test` and `clean`
 are in [actions.md](actions.md), `gen` in [go.md](go.md), `gc` in
 [cache.md](cache.md). `serve` is a remote cache and hands actions to the
-machines running `worker`; both, and the `-remote` flags, are in
-[remote.md](remote.md). Patterns are in [workspace.md](workspace.md).
+machines running `worker`, and `token` makes a user of one a token;
+they, and the `-remote` flags, are in [remote.md](remote.md). Patterns are in [workspace.md](workspace.md).
 
 Every command loads the whole workspace first, and stops on any error:
 an unknown kind, a missing file, a dangling label or a cycle, each

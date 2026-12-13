@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zoctl/everything/internal/auth"
 	"github.com/zoctl/everything/internal/build"
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/gc"
@@ -90,6 +91,19 @@ func remoteToken(flagFile, blockFile string) (string, error) {
 	return "", nil
 }
 
+// clientFiles sets the files of o the environment names: the
+// certificates to trust, and the certificate and key to bring.
+func clientFiles(o *rpc.Options) {
+	for _, v := range []struct {
+		env string
+		to  *string
+	}{{"EVERYTHING_REMOTE_CA", &o.CA}, {"EVERYTHING_REMOTE_CERT", &o.Cert}, {"EVERYTHING_REMOTE_KEY", &o.Key}} {
+		if s := os.Getenv(v.env); s != "" {
+			*v.to = s
+		}
+	}
+}
+
 // pick is the first of a flag, an environment variable and the
 // workspace's remote block that says anything; off says none.
 func pick(flag, env, block string) string {
@@ -130,15 +144,13 @@ func (a *app) remote(ctx context.Context, w *build.Workspace, f *remoteFlags) (*
 			rs.noUpload = !*f.upload
 		}
 	})
-	ca := block.CA
-	if v := os.Getenv("EVERYTHING_REMOTE_CA"); v != "" {
-		ca = v
-	}
-	token, err := remoteToken("", block.TokenFile)
-	if err != nil {
+	opts := rpc.Options{CA: block.CA, Cert: block.Cert, Key: block.Key}
+	clientFiles(&opts)
+	var err error
+	if opts.Token, err = remoteToken("", block.TokenFile); err != nil {
 		return nil, fmt.Errorf("the remote server's token: %w", err)
 	}
-	client, err := remote.Dial(target, rpc.Options{Token: token, CA: ca})
+	client, err := remote.Dial(target, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -214,21 +226,28 @@ func loopback(addr string) bool {
 }
 
 func (a *app) serve(args []string) int {
-	fs := a.flags("serve", "[-listen addr] [-dir dir] [-token-file file] [-tls-cert file -tls-key file] [-open]", `Serves Bazel's Remote Execution API v2 over gRPC: a content addressable
+	fs := a.flags("serve", "[-listen addr] [-dir dir] [-token-file file] [-users file] [-tls-cert file -tls-key file [-tls-client-ca file]] [-open]", `Serves Bazel's Remote Execution API v2 over gRPC: a content addressable
 store, an action cache, ByteStream, and an Execution service that hands
 actions to the workers everything worker connects. everything build
 -remote-cache or -remote-exec uses it.
 
 Without workers it's a cache. It keeps what it's sent in -dir, trimmed
-to -size and -age as everything gc trims a build's cache. A token, from
-$EVERYTHING_REMOTE_TOKEN or -token-file, is what clients and workers
-have to bring; a server other machines can reach wants one, and TLS to
-keep it private.`)
+to -size and -age as everything gc trims a build's cache.
+
+A server other machines can reach wants to know who's calling, and TLS
+to keep it private. One token, from $EVERYTHING_REMOTE_TOKEN or
+-token-file, lets whoever brings it do everything. -users is a file of
+users with a token and roles each, which everything token adds to:
+read for the cache, write to fill it and run actions, worker to run
+them. -tls-client-ca has every connection bring a certificate, which
+is enough alone or names a user of the file.`)
 	listen := fs.String("listen", defaultListen, "the address to listen on")
 	dirFlag := fs.String("dir", "", "where the blobs and results go (default the user cache directory's everything-server)")
 	tokenFile := fs.String("token-file", "", "a file holding the token calls have to bring")
+	usersFile := fs.String("users", "", "a file of users: a name, roles and sha256:<hex of the token's SHA-256> or cert a line")
 	cert := fs.String("tls-cert", "", "a certificate's file, to serve TLS")
 	key := fs.String("tls-key", "", "its key's file")
+	clientCA := fs.String("tls-client-ca", "", "a file of PEM certificates: connections have to bring a certificate one of them signed")
 	size := fs.String("size", "", "the store's size limit, like 50G (default $EVERYTHING_CACHE_SIZE, else 10G)")
 	age := fs.String("age", "", "how long a blob stays unused, like 30d (default $EVERYTHING_CACHE_AGE, else 30d)")
 	open := fs.Bool("open", false, "listen beyond this machine without a token")
@@ -243,12 +262,23 @@ keep it private.`)
 	if (*cert == "") != (*key == "") {
 		return a.fail(errors.New("-tls-cert and -tls-key go together"))
 	}
+	if *clientCA != "" && *cert == "" {
+		return a.fail(errors.New("-tls-client-ca takes TLS: -tls-cert and -tls-key"))
+	}
 	token, err := remoteToken(*tokenFile, "")
 	if err != nil {
 		return a.fail(err)
 	}
-	if token == "" && !*open && !loopback(*listen) {
-		return a.fail(fmt.Errorf("%s is reachable from other machines, and without a token anyone there can fill the cache and run commands on the workers: set $EVERYTHING_REMOTE_TOKEN or -token-file, or pass -open", *listen))
+	logf := a.logger()
+	policy := &auth.Policy{Token: token, Certs: *clientCA != ""}
+	if *usersFile != "" {
+		if policy.Users, err = auth.Load(abs(a.cwd, *usersFile)); err != nil {
+			return a.fail(err)
+		}
+		policy.Users.Log = logf
+	}
+	if policy.Open() && !*open && !loopback(*listen) {
+		return a.fail(fmt.Errorf("%s is reachable from other machines, and without a token anyone there can fill the cache and run commands on the workers: set $EVERYTHING_REMOTE_TOKEN, -token-file or -users, or pass -open", *listen))
 	}
 	max, maxAge, err := limits(*size, *age)
 	if err != nil {
@@ -268,9 +298,11 @@ keep it private.`)
 	if err != nil {
 		return a.fail(err)
 	}
-	logf := a.logger()
-	s := server.New(store, server.Options{Max: max, MaxAge: maxAge, Log: logf})
-	s.RPC().Token, s.RPC().Log = token, logf
+	s := server.New(store, server.Options{Max: max, MaxAge: maxAge, Auth: policy, Log: logf})
+	s.RPC().Log = logf
+	if *clientCA != "" {
+		s.RPC().ClientCA = abs(a.cwd, *clientCA)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go s.Run(ctx)
@@ -278,9 +310,19 @@ keep it private.`)
 	if *cert != "" {
 		scheme = "grpcs"
 	}
-	with := "no token"
+	var asks []string
 	if token != "" {
-		with = "a token"
+		asks = append(asks, "a token")
+	}
+	if policy.Users != nil {
+		asks = append(asks, fmt.Sprintf("%d users", policy.Users.Len()))
+	}
+	if policy.Certs {
+		asks = append(asks, "client certificates")
+	}
+	with := "no token"
+	if len(asks) > 0 {
+		with = strings.Join(asks, ", ")
 	}
 	logf("serving %s://%s from %s with %s", scheme, l.Addr(), store.Dir(), with)
 	if err := s.RPC().Serve(ctx, l, *cert, *key); err != nil {
@@ -290,7 +332,7 @@ keep it private.`)
 }
 
 func (a *app) worker(args []string) int {
-	fs := a.flags("worker", "[-j n] [-name name] [-platform k=v,...] [-sandbox=false] [-timeout d] [-dir dir] [-token-file file] [-ca file] grpc://host:port", `Runs actions for an everything serve: it connects to the server, takes
+	fs := a.flags("worker", "[-j n] [-name name] [-platform k=v,...] [-sandbox=false] [-timeout d] [-dir dir] [-token-file file] [-ca file] [-cert file -key file] grpc://host:port", `Runs actions for an everything serve: it connects to the server, takes
 the actions its platform fits, fetches their inputs and toolchains from
 the server's store, runs each in a sandbox as a build here would, and
 uploads what it made. It needs nothing installed but everything itself,
@@ -299,7 +341,7 @@ and reaches the server, not the other way round.
 A worker says it has OSFamily and ISA for this machine, and whatever
 -platform adds: an action asking for a property runs only on a worker
 having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
--token-file.`)
+-token-file: the server's own, or a user's with the worker role.`)
 	jobs := fs.Int("j", 0, "actions at once (default one per CPU)")
 	name := fs.String("name", "", "what the server's log calls it (default the host's name)")
 	platform := fs.String("platform", "", "more platform properties, like pool=big,gpu=true")
@@ -308,6 +350,8 @@ having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
 	dirFlag := fs.String("dir", "", "its cache of blobs, toolchains and modules (default the user cache directory's everything-worker)")
 	tokenFile := fs.String("token-file", "", "a file holding the server's token")
 	ca := fs.String("ca", "", "a file of PEM certificates to trust for a grpcs server, instead of the system's")
+	cert := fs.String("cert", "", "a certificate's file, for a server that wants one (default $EVERYTHING_REMOTE_CERT)")
+	key := fs.String("key", "", "its key's file (default $EVERYTHING_REMOTE_KEY)")
 	size := fs.String("size", "", "the cache's size limit, like 50G (default $EVERYTHING_CACHE_SIZE, else 10G)")
 	age := fs.String("age", "", "how long an entry stays unused, like 30d (default $EVERYTHING_CACHE_AGE, else 30d)")
 	rest, err := parse(fs, args)
@@ -333,9 +377,14 @@ having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
 	if err != nil {
 		return a.fail(err)
 	}
-	if *ca == "" {
-		*ca = os.Getenv("EVERYTHING_REMOTE_CA")
+	var opts rpc.Options
+	clientFiles(&opts)
+	for _, f := range []struct{ flag, to *string }{{ca, &opts.CA}, {cert, &opts.Cert}, {key, &opts.Key}} {
+		if *f.flag != "" {
+			*f.to = *f.flag
+		}
 	}
+	opts.Token = token
 	max, maxAge, err := limits(*size, *age)
 	if err != nil {
 		return a.fail(err)
@@ -346,7 +395,7 @@ having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
 			return a.fail(err)
 		}
 	}
-	client, err := remote.Dial(rest[0], rpc.Options{Token: token, CA: *ca})
+	client, err := remote.Dial(rest[0], opts)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -363,5 +412,69 @@ having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
 	defer stop()
 	logf("working for %s", rest[0])
 	w.Run(ctx)
+	return 0
+}
+
+func (a *app) token(args []string) int {
+	fs := a.flags("token", "[-role roles] [-users file] name", `Makes a token for a user of an everything serve -users: it prints the
+token, which is theirs to keep and isn't stored anywhere, and the line
+of the users file that lets it in, which holds the token's SHA-256 and
+not the token. With -users the line is added to that file, which the
+server reads again when it changes; taking a line out locks its token
+out.
+
+Roles are read (fetch from the cache: everyone has it), write (fill
+the cache and run actions, as a build does) and worker (run actions
+for the server).`)
+	role := fs.String("role", "write", "the user's roles, comma separated: read, write, worker")
+	usersFile := fs.String("users", "", "the users file to add the line to")
+	rest, err := parse(fs, args)
+	if err != nil {
+		return flagExit(err)
+	}
+	if len(rest) != 1 {
+		fs.Usage()
+		return 2
+	}
+	name := rest[0]
+	if name == "" || strings.ContainsAny(name, " \t\n#") {
+		return a.fail(fmt.Errorf("%q isn't a name: no spaces, and no #", name))
+	}
+	roles, err := auth.ParseRoles(*role)
+	if err != nil {
+		return a.fail(err)
+	}
+	token := auth.NewToken()
+	line := auth.Line(name, roles, token)
+	if *usersFile == "" {
+		fmt.Fprintln(a.stdout, token)
+		fmt.Fprintf(a.stderr, "everything: the line for the server's users file:\n%s\n", line)
+		return 0
+	}
+	file := abs(a.cwd, *usersFile)
+	if old, err := os.ReadFile(file); err == nil {
+		// Not a line after one that doesn't end, and not into a file
+		// the server couldn't read.
+		if _, err := auth.Parse(strings.NewReader(string(old))); err != nil {
+			return a.fail(fmt.Errorf("%s: %w", file, err))
+		}
+		if len(old) > 0 && old[len(old)-1] != '\n' {
+			line = "\n" + line
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return a.fail(err)
+	}
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return a.fail(err)
+	}
+	if _, err = fmt.Fprintln(f, line); err == nil {
+		err = f.Close()
+	}
+	if err != nil {
+		return a.fail(err)
+	}
+	fmt.Fprintln(a.stdout, token)
+	fmt.Fprintf(a.stderr, "everything: added %s to %s\n", name, file)
 	return 0
 }

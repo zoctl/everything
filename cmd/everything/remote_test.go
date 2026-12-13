@@ -8,7 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/zoctl/everything/internal/auth"
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/fetch"
 	"github.com/zoctl/everything/internal/remote"
@@ -21,6 +23,12 @@ import (
 // serveRemote starts a server on a port of its own and returns its URL.
 func serveRemote(t *testing.T, token string) string {
 	t.Helper()
+	return serveWith(t, &auth.Policy{Token: token})
+}
+
+// serveWith is serveRemote for a server with a policy of its own.
+func serveWith(t *testing.T, policy *auth.Policy) string {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Skipf("can't listen: %v", err)
@@ -29,8 +37,7 @@ func serveRemote(t *testing.T, token string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := server.New(store, server.Options{})
-	s.RPC().Token = token
+	s := server.New(store, server.Options{Auth: policy})
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -228,12 +235,14 @@ func TestRemoteExecFlag(t *testing.T) {
 }
 
 func TestServeAndWorkerFlags(t *testing.T) {
-	for _, v := range []string{"EVERYTHING_REMOTE_TOKEN", "EVERYTHING_REMOTE_TOKEN_FILE", "EVERYTHING_REMOTE_CA", "EVERYTHING_CACHE_SIZE", "EVERYTHING_CACHE_AGE"} {
+	for _, v := range []string{"EVERYTHING_REMOTE_TOKEN", "EVERYTHING_REMOTE_TOKEN_FILE", "EVERYTHING_REMOTE_CA", "EVERYTHING_REMOTE_CERT", "EVERYTHING_REMOTE_KEY", "EVERYTHING_CACHE_SIZE", "EVERYTHING_CACHE_AGE"} {
 		t.Setenv(v, "")
 	}
 	dir := t.TempDir()
 	empty := filepath.Join(dir, "empty")
 	os.WriteFile(empty, []byte("\n"), 0o600)
+	badUsers := filepath.Join(dir, "bad-users")
+	os.WriteFile(badUsers, []byte("alice\n"), 0o600)
 	for _, tc := range []struct {
 		args []string
 		code int
@@ -245,6 +254,15 @@ func TestServeAndWorkerFlags(t *testing.T) {
 		{[]string{"serve", "-dir", dir, "-token-file", filepath.Join(dir, "none")}, 1, "no such file"},
 		{[]string{"serve", "-dir", dir, "-token-file", empty}, 1, "holds no token"},
 		{[]string{"serve", "-dir", dir, "-size", "lots"}, 1, "lots"},
+		{[]string{"serve", "-dir", dir, "-users", filepath.Join(dir, "none")}, 1, "no such file"},
+		{[]string{"serve", "-dir", dir, "-users", badUsers}, 1, "line 1: want a name, roles and sha256:<hex> or cert"},
+		{[]string{"serve", "-dir", dir, "-tls-client-ca", "ca.pem"}, 1, "-tls-client-ca takes TLS"},
+		{[]string{"token"}, 2, "Usage: everything token"},
+		{[]string{"token", "a", "b"}, 2, "Usage: everything token"},
+		{[]string{"token", "-role", "admin", "a"}, 1, `"admin" isn't a role`},
+		{[]string{"token", "two words"}, 1, "isn't a name"},
+		{[]string{"token", "-users", badUsers, "a"}, 1, "line 1: want a name"},
+		{[]string{"worker", "-dir", dir, "-cert", "c.pem", "grpcs://127.0.0.1:1"}, 1, "a client certificate and its key go together"},
 		{[]string{"serve", "extra"}, 2, "Usage: everything serve"},
 		{[]string{"worker"}, 2, "Usage: everything worker"},
 		{[]string{"worker", "-dir", dir, "-platform", "pool", "grpc://127.0.0.1:1"}, 1, "-platform takes name=value pairs"},
@@ -299,5 +317,97 @@ func TestServeAndWorkerFlags(t *testing.T) {
 		if loopback(addr) != want {
 			t.Errorf("loopback(%q) = %v", addr, !want)
 		}
+	}
+}
+
+// TestTokens makes users with everything token and builds as them: the
+// writer fills the cache, the reader builds from it and adds nothing,
+// and one taken out of the file is a stranger.
+func TestTokens(t *testing.T) {
+	needSandbox(t)
+	for _, v := range []string{"EVERYTHING_REMOTE_CACHE", "EVERYTHING_REMOTE_EXEC", "EVERYTHING_REMOTE_TOKEN", "EVERYTHING_REMOTE_TOKEN_FILE", "EVERYTHING_REMOTE_CA", "EVERYTHING_REMOTE_CERT", "EVERYTHING_REMOTE_KEY"} {
+		t.Setenv(v, "")
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "users")
+	token := func(args ...string) string {
+		t.Helper()
+		out, errs, code := everything(t, append([]string{"-C", dir, "token"}, args...)...)
+		if code != 0 || len(strings.TrimSpace(out)) != 64 {
+			t.Fatalf("everything token %s = %d %q, stderr %q", strings.Join(args, " "), code, out, errs)
+		}
+		return strings.TrimSpace(out)
+	}
+	writer := token("-users", "users", "alice")
+	reader := token("-users", "users", "-role", "read", "ci")
+	// Without -users the line is for whoever keeps the file.
+	out, errs, code := everything(t, "token", "-role", "worker,write", "worker1")
+	line := auth.Line("worker1", []auth.Role{auth.Work, auth.Write}, strings.TrimSpace(out))
+	if code != 0 || !strings.Contains(errs, "\n"+line+"\n") {
+		t.Errorf("everything token worker1 = %d %q, stderr %q; want the line %q", code, out, errs, line)
+	}
+	got, err := os.ReadFile(file)
+	want := auth.Line("alice", []auth.Role{auth.Write}, writer) + "\n" + auth.Line("ci", []auth.Role{auth.Read}, reader) + "\n"
+	if err != nil || string(got) != want {
+		t.Fatalf("the users file = %q, %v; want %q", got, err, want)
+	}
+	if strings.Contains(string(got), writer) || strings.Contains(string(got), reader) {
+		t.Error("the users file holds a token")
+	}
+	if fi, err := os.Stat(file); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the users file's mode: %v, %v", fi.Mode(), err)
+	}
+	// A file that ends without a newline gets one first.
+	if err := os.WriteFile(file, got[:len(got)-1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gone := token("-users", file, "-role", "write", "bob")
+	users, err := auth.Load(file)
+	if err != nil || users.Len() != 3 {
+		t.Fatalf("the users file after a third: %v, %v", users, err)
+	}
+
+	url := serveWith(t, &auth.Policy{Users: users})
+	ws := remoteWorkspace(t, "")
+	build := func(token string) (string, string) {
+		t.Helper()
+		fresh(t)
+		t.Setenv("EVERYTHING_REMOTE_TOKEN", token)
+		out, errs, code := everything(t, "-C", ws, "test", "-remote-cache", url, "//...")
+		if code != 0 {
+			t.Fatalf("the build = %d %q, stderr %q", code, out, errs)
+		}
+		return out, errs
+	}
+	// The reader first: nothing's there, it runs here, and what it
+	// made stays here, without a word about it.
+	if _, errs := build(reader); !strings.HasSuffix(errs, "1 action: 1 ran, 0 cached; 1 test: 1 passed\n") || strings.Contains(errs, "warning") {
+		t.Errorf("the reader's first build: stderr %q", errs)
+	}
+	if _, errs := build(reader); !strings.HasSuffix(errs, "1 action: 1 ran, 0 cached; 1 test: 1 passed\n") {
+		t.Errorf("the reader's second build found something in the cache: stderr %q", errs)
+	}
+	if _, errs := build(writer); !strings.HasSuffix(errs, "1 action: 1 ran, 0 cached; 1 test: 1 passed\n") {
+		t.Errorf("the writer's build: stderr %q", errs)
+	}
+	if out, errs := build(reader); !strings.Contains(out, "PASS   //:ok (remote cache)\n") || !strings.HasSuffix(errs, "1 action: 0 ran, 1 cached; 1 test: 1 passed; 2 remote\n") {
+		t.Errorf("the reader's build after the writer's = %q, stderr %q", out, errs)
+	}
+	// A reader can't have its actions run there.
+	fresh(t)
+	_, errs, code = everything(t, "-C", ws, "test", "-remote-exec", url, "//...")
+	if code != 1 || !strings.Contains(errs, "doesn't run actions") {
+		t.Errorf("the reader's -remote-exec = %d, stderr %q", code, errs)
+	}
+	// bob's token works until his line goes.
+	if _, errs := build(gone); !strings.HasSuffix(errs, "2 remote\n") {
+		t.Errorf("bob's build: stderr %q", errs)
+	}
+	if err := os.WriteFile(file, []byte(want), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if _, errs := build(gone); !strings.Contains(errs, "warning: the remote cache "+url) || !strings.Contains(errs, "UNAUTHENTICATED") {
+		t.Errorf("bob's build once he's out of the file: stderr %q", errs)
 	}
 }

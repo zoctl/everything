@@ -46,6 +46,7 @@ Commands:
   lock      pick the toolchains' versions and sums into everything.hcl.lock
   serve     serve a remote cache, and run actions on the workers that join it
   worker    run actions for a server
+  token     make a token for a user of a server
   version   print the version
 
 Patterns:
@@ -64,6 +65,8 @@ Environment:
   EVERYTHING_REMOTE_EXEC   a server to run the actions on too
   EVERYTHING_REMOTE_TOKEN  the token it wants (or _TOKEN_FILE, a file's)
   EVERYTHING_REMOTE_CA     a file of certificates to trust for grpcs
+  EVERYTHING_REMOTE_CERT   a certificate's file, for a server that wants
+                           one (and _KEY, its key's)
 
 Flags:
   -w dir   the workspace (default $EVERYTHING_WORKSPACE, else the nearest
@@ -155,6 +158,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return a.serve(rest)
 	case "worker":
 		return a.worker(rest)
+	case "token":
+		return a.token(rest)
 	case "version":
 		fmt.Fprintln(stdout, "everything", version)
 		return 0

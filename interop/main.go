@@ -13,6 +13,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -77,9 +79,16 @@ func main() {
 func client(addr string) {
 	creds := insecure.NewCredentials()
 	if ca := os.Getenv("CA"); ca != "" {
-		var err error
-		creds, err = credentials.NewClientTLSFromFile(ca, "")
+		pem, err := os.ReadFile(ca)
 		must(err, "the CA")
+		cfg := &tls.Config{RootCAs: x509.NewCertPool()}
+		cfg.RootCAs.AppendCertsFromPEM(pem)
+		if cert := os.Getenv("CERT"); cert != "" {
+			pair, err := tls.LoadX509KeyPair(cert, os.Getenv("KEY"))
+			must(err, "the client certificate")
+			cfg.Certificates = []tls.Certificate{pair}
+		}
+		creds = credentials.NewTLS(cfg)
 	}
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	must(err, "dial")

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zoctl/everything/internal/auth"
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/reapi"
@@ -43,6 +44,18 @@ func (l *logger) logf(format string, args ...any) {
 	l.lines = append(l.lines, format)
 }
 
+// has reports whether the log heard a line of this format.
+func (l *logger) has(format string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, f := range l.lines {
+		if f == format {
+			return true
+		}
+	}
+	return false
+}
+
 func store(t *testing.T) *cas.Store {
 	t.Helper()
 	s, err := cas.Open(t.TempDir())
@@ -60,8 +73,15 @@ func start(t *testing.T, opts server.Options, token string) *rig {
 	}
 	r := &rig{t: t, server: store(t), local: store(t), logs: &logger{}}
 	opts.Log = r.logs.logf
+	if token != "" {
+		policy := auth.Policy{}
+		if opts.Auth != nil {
+			policy = *opts.Auth
+		}
+		policy.Token = token
+		opts.Auth = &policy
+	}
 	s := server.New(r.server, opts)
-	s.RPC().Token = token
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Add(2)

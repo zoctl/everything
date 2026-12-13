@@ -109,40 +109,114 @@ remote {
   upload     = false                             # read only
   ca         = "certs/cache.pem"
   token_file = "~/.config/everything/token"
+  cert       = "~/.config/everything/me.pem"     # for a server that wants one
+  key        = "~/.config/everything/me.key"
 }
 ```
 
 `cache` or `exec` is `grpc://host:port` or, with TLS, `grpcs://host:port`.
-`ca` and `token_file` are absolute, relative to the repo, or under the
-home directory with `~/`. Only the main repo's block counts.
+The files are absolute, relative to the repo, or under the home
+directory with `~/`. Only the main repo's block counts.
 
 ## Tokens and TLS
 
-A server takes one token, and every call from a build or a worker has to
-bring it.
+A build or a worker says who it is with a token, a certificate, or
+both.
 
 ```
 EVERYTHING_REMOTE_TOKEN        the token
 EVERYTHING_REMOTE_TOKEN_FILE   a file holding it
 EVERYTHING_REMOTE_CA           PEM certificates to trust for grpcs
+EVERYTHING_REMOTE_CERT, _KEY   a certificate and its key, for a server
+                               that wants one
 ```
 
-`serve` and `worker` also take `-token-file`, and `worker` takes `-ca`.
-A flag beats the environment, which beats the block's `token_file` and
-`ca`.
+`serve` and `worker` also take `-token-file`, and `worker` takes `-ca`,
+`-cert` and `-key`. A flag beats the environment, which beats the
+block.
 
-Whoever has the token can fill the cache with any result and run any
-command on the workers, as the user each worker runs as. `serve` listens
-on `127.0.0.1:8980` by default, and refuses another address without a
-token unless `-open` says the network is trusted. `grpc://` sends the
-token and everything else in the clear: beyond one machine or a private
-network, serve TLS with `-tls-cert` and `-tls-key` and use `grpcs://`. A
-certificate the system doesn't trust goes in `ca`.
+`serve` listens on `127.0.0.1:8980` by default, and refuses another
+address when it would ask callers for nothing, unless `-open` says the
+network is trusted. `grpc://` sends tokens and everything else in the
+clear: beyond one machine or a private network, serve TLS with
+`-tls-cert` and `-tls-key` and use `grpcs://`. A certificate the system
+doesn't trust goes in `ca`.
+
+### One token
 
 ```
 everything serve -listen :8980 -token-file /etc/everything/token \
   -tls-cert cert.pem -tls-key key.pem
 ```
+
+Every build and every worker brings the same token, from
+`$EVERYTHING_REMOTE_TOKEN` or `-token-file`. Whoever has it can fill the
+cache with any result and run any command on the workers, as the user
+each worker runs as. Changing it means handing the new one to everyone.
+
+### Users
+
+`-users` names a file with a line for each user: a name, roles, and what
+proves it's them.
+
+```
+alice   write         sha256:8f0e...   # her laptop
+ci      read          sha256:41c7...
+worker1 worker        sha256:d2a9...
+build1  write,worker  cert
+```
+
+| Role | What it may do |
+| --- | --- |
+| `read` | Fetch blobs and results. Every user has it. |
+| `write` | Also send blobs, store results and run actions: a build. |
+| `worker` | Take actions to run and send back what they made. |
+
+A build with a `read` token gets what's cached and keeps what it runs to
+itself, without a warning: the server tells it so. Give CI on pull
+requests that one, so a branch can't put a result in everyone's cache.
+A worker sees the inputs of every action it's handed, and nothing checks
+what it sends back: `worker` is for machines you run.
+
+`everything token` makes a token and its line:
+
+```
+$ everything token -users /etc/everything/users -role read ci
+3c9a52...                       the token, for ci to keep
+everything: added ci to /etc/everything/users
+```
+
+The file holds the SHA-256 of each token, not the token: reading it
+lets nobody in. A token is 32 random bytes, which is why a plain hash is
+enough; don't put the hash of a password there. Without `-users` the
+line is printed instead, for whoever keeps the file. `serve` reads the
+file again within a second of a change, so taking a line out locks its
+token out and a new line works at once, with no restart. A name can have
+two lines while its token changes. A file that stops parsing leaves the
+users as they were and says so in the log.
+
+`-token-file` beside `-users` still lets its token do everything.
+
+### Client certificates
+
+```
+everything serve -listen :8980 -users /etc/everything/users \
+  -tls-cert cert.pem -tls-key key.pem -tls-client-ca clients.pem
+everything worker -cert build1.pem -key build1.key grpcs://build.example.com:8980
+```
+
+With `-tls-client-ca`, a connection has to bring a certificate one of
+that file's authorities signed, or it's dropped before any call. What
+the certificate then allows:
+
+| Beside it | A certificate gets |
+| --- | --- |
+| nothing | Everything: the authority decides who's in. |
+| `-token-file` | Nothing alone. The call brings the token too. |
+| `-users` | The roles of the `cert` line whose name is its common name, or those of the token the call brings. |
+
+A certificate that's no user's and brings no token is refused, so an
+authority that signs other things doesn't let them all in.
 
 ## The server's store
 
@@ -210,3 +284,8 @@ network             true for a target tagged requires-network
 
 `serve` hands actions to its workers over a stream of its own,
 `/everything.Workers/Work`, which isn't part of the API.
+
+A call that isn't let in ends `UNAUTHENTICATED`, whatever it asked for,
+and one whose user lacks the role `PERMISSION_DENIED`. `GetCapabilities`
+answers for the caller: no `exec_enabled` and no action cache updates
+for a user without `write`.

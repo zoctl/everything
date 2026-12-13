@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zoctl/everything/internal/auth"
 	"github.com/zoctl/everything/internal/fetch"
 	"github.com/zoctl/everything/internal/reapi"
 	"github.com/zoctl/everything/internal/rpc"
@@ -381,7 +382,11 @@ func (s *Server) work(st *rpc.ServerStream) error {
 	}
 	s.mu.Lock()
 	if streams() == 0 {
-		s.log("worker %s joined with %s", hello.Name, describe(hello.Platform))
+		as := ""
+		if u := auth.From(st.Context()); u.Name != "" {
+			as = ", as " + u.Name
+		}
+		s.log("worker %s joined with %s%s", hello.Name, describe(hello.Platform), as)
 	}
 	s.workers[w] = true
 	s.mu.Unlock()

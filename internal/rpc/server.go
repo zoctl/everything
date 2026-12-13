@@ -2,12 +2,16 @@ package rpc
 
 import (
 	"context"
-	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,11 +53,24 @@ func (s *ServerStream) Send(msg []byte) error {
 // A Handler serves one call. What it returns is the call's status.
 type Handler func(s *ServerStream) error
 
+// A Caller is what a call brought to say who it's from, either of
+// which may be missing.
+type Caller struct {
+	// Token is what came as "authorization: Bearer <token>".
+	Token string
+	// Cert is the certificate the connection proved, with ClientCA.
+	Cert *x509.Certificate
+}
+
 // A Server is an http.Handler serving gRPC methods.
 type Server struct {
-	// Token, when set, is what every call has to bring as
-	// "authorization: Bearer <token>".
-	Token string
+	// Auth, when set, decides whether a call of method goes ahead: its
+	// error is the call's status, and its context is the handler's.
+	Auth func(ctx context.Context, method string, c Caller) (context.Context, error)
+	// ClientCA, when set, is a file of PEM certificates. Served with
+	// TLS, a connection then has to bring a certificate one of them
+	// signed.
+	ClientCA string
 	// Log, when set, hears what net/http says of connections that go
 	// wrong, a line at a time.
 	Log      func(format string, args ...any)
@@ -74,6 +91,16 @@ func (s *Server) Handle(method string, h Handler) {
 		s.handlers = map[string]Handler{}
 	}
 	s.handlers[method] = h
+}
+
+// Methods are the methods the server has, sorted.
+func (s *Server) Methods() []string {
+	out := make([]string, 0, len(s.handlers))
+	for m := range s.handlers {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Unary serves a method with one request and one response.
@@ -111,11 +138,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	st := &ServerStream{ctx: ctx, r: r, w: w, rc: http.NewResponseController(w)}
 	var err error
+	if s.Auth != nil && r.Method == http.MethodPost {
+		if c, aerr := s.Auth(ctx, r.URL.Path, caller(r)); aerr != nil {
+			err = aerr
+		} else {
+			st.ctx = c
+		}
+	}
 	switch handler := s.handlers[r.URL.Path]; {
+	case err != nil:
 	case r.Method != http.MethodPost:
 		err = Errorf(Unimplemented, "gRPC calls are POSTs")
-	case !s.allowed(r):
-		err = Errorf(Unauthenticated, "the server wants a token, and the call brought none or another")
 	case handler == nil:
 		err = Errorf(Unimplemented, "%s isn't a method here", r.URL.Path)
 	default:
@@ -135,12 +168,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) allowed(r *http.Request) bool {
-	if s.Token == "" {
-		return true
+func caller(r *http.Request) Caller {
+	var c Caller
+	c.Token, _ = strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	// Verified chains, not peer certificates: those are whatever the
+	// client sent.
+	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 {
+		c.Cert = r.TLS.VerifiedChains[0][0]
 	}
-	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return ok && subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) == 1
+	return c
+}
+
+// pool reads a file of PEM certificates.
+func pool(file string) (*x509.CertPool, error) {
+	pem, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	p := x509.NewCertPool()
+	if !p.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%s holds no PEM certificate", file)
+	}
+	return p, nil
 }
 
 // Serve serves gRPC on l until ctx is done: with TLS when cert and key
@@ -157,6 +206,16 @@ func (s *Server) Serve(ctx context.Context, l net.Listener, cert, key string) er
 	}
 	if s.Log != nil {
 		hs.ErrorLog = log.New(logWriter(s.Log), "", 0)
+	}
+	if s.ClientCA != "" {
+		if cert == "" {
+			return errors.New("client certificates take TLS: a certificate and a key to serve with")
+		}
+		cas, err := pool(s.ClientCA)
+		if err != nil {
+			return err
+		}
+		hs.TLSConfig = &tls.Config{ClientCAs: cas, ClientAuth: tls.RequireAndVerifyClientCert}
 	}
 	done := make(chan struct{})
 	go func() {
