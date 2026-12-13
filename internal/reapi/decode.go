@@ -37,6 +37,8 @@ func UnmarshalDirectory(b []byte) (*Directory, error) {
 			})
 			d.Directories = append(d.Directories, n)
 			return err
+		case 3:
+			d.Symlinks++
 		}
 		return nil
 	})

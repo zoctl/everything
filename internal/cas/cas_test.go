@@ -1,9 +1,13 @@
 package cas
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/zoctl/everything/internal/reapi"
@@ -72,5 +76,107 @@ func TestStore(t *testing.T) {
 	}
 	if r, err := s.Action(key); err != nil || !reflect.DeepEqual(r, want) {
 		t.Fatalf("Action = %+v, %v", r, err)
+	}
+}
+
+// What a server is sent: blobs that have to match their digests, and
+// digests that have to be digests.
+func TestFromOutside(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("some data")
+	d := reapi.DigestOf(data)
+	for what, want := range map[string]reapi.Digest{
+		"another hash": {Hash: reapi.DigestOf([]byte("else")).Hash, Size: d.Size},
+		"another size": {Hash: d.Hash, Size: d.Size + 1},
+		"a path":       {Hash: "../../../../escaped", Size: d.Size},
+		"no hash":      {Size: d.Size},
+	} {
+		if err := s.PutReader(bytes.NewReader(data), want); !errors.Is(err, ErrDigest) {
+			t.Errorf("PutReader with %s: %v", what, err)
+		}
+		if s.Has(want) {
+			t.Errorf("PutReader with %s left a blob", what)
+		}
+	}
+	if left, _ := os.ReadDir(filepath.Join(s.Dir(), "tmp")); len(left) != 0 {
+		t.Errorf("refused blobs left %d temporary files", len(left))
+	}
+	if err := s.PutReader(bytes.NewReader(data), d); err != nil || !s.Has(d) {
+		t.Fatalf("PutReader: %v", err)
+	}
+	f, err := s.Open(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(f)
+	f.Close()
+	if !bytes.Equal(got, data) {
+		t.Errorf("Open read %q", got)
+	}
+	if sized, ok := s.Sized(d.Hash); !ok || sized != d {
+		t.Errorf("Sized = %v, %v", sized, ok)
+	}
+	if _, ok := s.Sized(reapi.DigestOf([]byte("absent")).Hash); ok {
+		t.Error("Sized found a blob that isn't there")
+	}
+
+	// Digests that aren't: nothing is there, nothing panics, nothing
+	// lands outside the store.
+	for _, hash := range []string{"", "ab", "../../../../escaped", strings.ToUpper(d.Hash), d.Hash + "0", d.Hash[:63] + "g"} {
+		bad := reapi.Digest{Hash: hash, Size: d.Size}
+		if ValidHash(hash) {
+			t.Errorf("ValidHash(%q)", hash)
+		}
+		if s.Has(bad) {
+			t.Errorf("Has(%q)", hash)
+		}
+		if _, err := s.Open(bad); err == nil {
+			t.Errorf("Open(%q) worked", hash)
+		}
+		if _, ok := s.Sized(hash); ok {
+			t.Errorf("Sized(%q)", hash)
+		}
+		if b, err := s.ActionBytes(bad); b != nil || err != nil {
+			t.Errorf("ActionBytes(%q) = %q, %v", hash, b, err)
+		}
+		if err := s.PutActionBytes(bad, []byte("x")); err == nil {
+			t.Errorf("PutActionBytes(%q) worked", hash)
+		}
+		if err := s.Link(bad, filepath.Join(t.TempDir(), "f"), false); err == nil {
+			t.Errorf("Link(%q) worked", hash)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(s.Dir()), "escaped")); err == nil {
+		t.Error("a digest that's a path made a file outside the store")
+	}
+
+	// A result is kept as it came, fields this package doesn't know
+	// included, and an empty one isn't no result.
+	key := reapi.DigestOf([]byte("an action"))
+	if b, err := s.ActionBytes(key); b != nil || err != nil {
+		t.Errorf("ActionBytes before any = %q, %v", b, err)
+	}
+	raw := append((&reapi.ActionResult{ExitCode: 2}).Marshal(), 0x7a, 0x01, 'x') // and a field 15
+	if err := s.PutActionBytes(key, raw); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := s.ActionBytes(key); err != nil || !bytes.Equal(b, raw) {
+		t.Errorf("ActionBytes = %x, %v; want %x", b, err, raw)
+	}
+	if r, err := s.Action(key); err != nil || r == nil || r.ExitCode != 2 {
+		t.Errorf("Action = %+v, %v", r, err)
+	}
+	empty := reapi.DigestOf([]byte("another"))
+	if err := s.PutAction(empty, &reapi.ActionResult{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := s.ActionBytes(empty); b == nil || len(b) != 0 || err != nil {
+		t.Errorf("an empty result = %v, %v", b, err)
+	}
+	if r, err := s.Action(empty); r == nil || err != nil {
+		t.Errorf("an empty result decodes to %v, %v", r, err)
 	}
 }

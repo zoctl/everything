@@ -37,7 +37,13 @@ func Open(dir string) (*Store, error) {
 // Dir returns the cache's directory.
 func (s *Store) Dir() string { return s.dir }
 
+// path is where the blob or result d names is. A digest from outside
+// that isn't a SHA-256 names a file that's never there, not one
+// somewhere else.
 func (s *Store) path(kind string, d reapi.Digest) string {
+	if !ValidHash(d.Hash) {
+		return filepath.Join(s.dir, kind, "invalid", "none")
+	}
 	return filepath.Join(s.dir, kind, d.Hash[:2], d.Hash)
 }
 
@@ -190,6 +196,20 @@ func copyFrom(w io.Writer, name string) error {
 // Action returns the cached result of the action whose digest is key,
 // nil when there's none.
 func (s *Store) Action(key reapi.Digest) (*reapi.ActionResult, error) {
+	b, err := s.ActionBytes(key)
+	if b == nil || err != nil {
+		return nil, err
+	}
+	r, err := reapi.UnmarshalActionResult(b)
+	if err != nil {
+		return nil, fmt.Errorf("action cache %s: %w", key, err)
+	}
+	return r, nil
+}
+
+// ActionBytes returns the cached result of the action whose digest is
+// key as it was stored, nil when there's none, and marks it used.
+func (s *Store) ActionBytes(key reapi.Digest) ([]byte, error) {
 	p := s.path("ac", key)
 	b, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
@@ -199,18 +219,90 @@ func (s *Store) Action(key reapi.Digest) (*reapi.ActionResult, error) {
 		return nil, err
 	}
 	gc.Touch(p, nil)
-	r, err := reapi.UnmarshalActionResult(b)
-	if err != nil {
-		return nil, fmt.Errorf("action cache %s: %w", key, err)
+	if b == nil {
+		b = []byte{}
 	}
-	return r, nil
+	return b, nil
 }
 
 // PutAction caches r as the result of the action whose digest is key.
 func (s *Store) PutAction(key reapi.Digest, r *reapi.ActionResult) error {
-	b := r.Marshal()
+	return s.PutActionBytes(key, r.Marshal())
+}
+
+// PutActionBytes caches b, an encoded ActionResult, as the result of
+// the action whose digest is key: every field of it, known here or not.
+func (s *Store) PutActionBytes(key reapi.Digest, b []byte) error {
+	if !ValidHash(key.Hash) {
+		return fmt.Errorf("%q isn't an action's digest", key.Hash)
+	}
 	return s.write(s.path("ac", key), 0o644, func(w io.Writer) error {
 		_, err := w.Write(b)
 		return err
 	})
+}
+
+// Open opens the blob d for reading, and marks it used.
+func (s *Store) Open(d reapi.Digest) (*os.File, error) {
+	if !s.Has(d) {
+		return nil, fmt.Errorf("blob %s: %w", d, os.ErrNotExist)
+	}
+	return os.Open(s.path("cas", d))
+}
+
+// ErrDigest is a blob that isn't what its digest says.
+var ErrDigest = errors.New("the blob doesn't match its digest")
+
+// PutReader stores what r holds as the blob want, which it has to be:
+// ErrDigest otherwise, and nothing is stored.
+func (s *Store) PutReader(r io.Reader, want reapi.Digest) error {
+	tmp, err := os.CreateTemp(filepath.Join(s.dir, "tmp"), "blob")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), r)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if got := (reapi.Digest{Hash: hex.EncodeToString(h.Sum(nil)), Size: n}); got != want {
+		return fmt.Errorf("%w: it's %s, not %s", ErrDigest, got, want)
+	}
+	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
+		return err
+	}
+	return s.place(tmp.Name(), s.path("cas", want))
+}
+
+// Sized returns the digest of the blob whose SHA-256 is hash, when the
+// store has it.
+func (s *Store) Sized(hash string) (reapi.Digest, bool) {
+	if !ValidHash(hash) {
+		return reapi.Digest{}, false
+	}
+	d := reapi.Digest{Hash: hash}
+	fi, err := os.Stat(s.path("cas", d))
+	if err != nil {
+		return d, false
+	}
+	d.Size = fi.Size()
+	return d, true
+}
+
+// ValidHash reports whether hash is a SHA-256 in lower-case hex, which
+// is what a digest from outside has to be before it names a file here.
+func ValidHash(hash string) bool {
+	if len(hash) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		if c := hash[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }

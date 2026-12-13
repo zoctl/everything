@@ -48,6 +48,9 @@ type DirectoryNode struct {
 type Directory struct {
 	Files       []FileNode
 	Directories []DirectoryNode
+	// Symlinks is how many symlinks a decoded Directory had. They
+	// aren't kept, and Marshal writes none.
+	Symlinks int
 }
 
 // An EnvVar is one of a Command's environment variables.
@@ -242,7 +245,8 @@ func (a *Action) Marshal() []byte {
 	return e
 }
 
-// Marshal encodes r.
+// Marshal encodes r. It's never nil: a result with nothing to say is
+// still a result.
 func (r *ActionResult) Marshal() []byte {
 	var e enc
 	for _, f := range r.OutputFiles {
@@ -261,6 +265,10 @@ func (r *ActionResult) Marshal() []byte {
 	e.varint(4, uint64(int64(r.ExitCode)))
 	e.digest(6, r.StdoutDigest)
 	e.digest(8, r.StderrDigest)
+	if e == nil {
+		// Not nil, which is no result at all where one is embedded.
+		return []byte{}
+	}
 	return e
 }
 
