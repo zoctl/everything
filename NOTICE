@@ -31,3 +31,7 @@ This product includes:
 
 - github.com/google/go-cmp and golang.org/x/text, Copyright The Go
   Authors, under the BSD 3-Clause license (their LICENSE files).
+
+- internal/zstd's decoder, copied from Go's internal/zstd (go1.27.5),
+  Copyright The Go Authors, under the BSD 3-Clause license
+  (internal/zstd/LICENSE). encode.go there is this project's.

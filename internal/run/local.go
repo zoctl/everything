@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -20,11 +21,28 @@ import (
 )
 
 // A File is a file in an input root or an output directory, by its
-// slash path there and its content in the store.
+// slash path there and its content in the store. One with a Link is a
+// symlink to that and has no content.
 type File struct {
 	Path       string
 	Digest     reapi.Digest
 	Executable bool
+	Link       string
+}
+
+// CheckLink refuses a symlink at the slash path p of a tree whose
+// target isn't relative or leaves the tree: neither would be the same
+// link on another machine.
+func CheckLink(p, target string) error {
+	switch to := path.Join(path.Dir(p), target); {
+	case target == "":
+		return fmt.Errorf("%s is a symlink to nothing", p)
+	case path.IsAbs(target) || filepath.IsAbs(target):
+		return fmt.Errorf("%s is a symlink to %s: a link's target has to be relative", p, target)
+	case to == ".." || strings.HasPrefix(to, "../"):
+		return fmt.Errorf("%s is a symlink to %s, which is outside the input root", p, target)
+	}
+	return nil
 }
 
 // A Job is one action for this machine: a command over an input root.
@@ -80,6 +98,15 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return nil, nil, err
+		}
+		if f.Link != "" {
+			if err := CheckLink(f.Path, f.Link); err != nil {
+				return nil, nil, err
+			}
+			if err := os.Symlink(filepath.FromSlash(f.Link), dst); err != nil {
+				return nil, nil, err
+			}
+			continue
 		}
 		if err := l.Store.Link(f.Digest, dst, f.Executable); err != nil {
 			return nil, nil, err
@@ -212,13 +239,19 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 			}
 			res.OutputFiles = append(res.OutputFiles, reapi.OutputFile{Path: o, Digest: d, Executable: fi.Mode()&0o111 != 0})
 		case fi.IsDir():
-			d, err := l.storeTree(p)
+			d, err := l.storeTree(p, fromRoot(root, p))
 			if err != nil {
 				return nil, all.Bytes(), fmt.Errorf("%s: %w", o, err)
 			}
 			res.OutputDirectories = append(res.OutputDirectories, reapi.OutputDirectory{Path: o, Tree: d})
+		case fi.Mode()&os.ModeSymlink != 0:
+			target, err := readLink(p, fromRoot(root, p))
+			if err != nil {
+				return nil, all.Bytes(), err
+			}
+			res.OutputSymlinks = append(res.OutputSymlinks, reapi.OutputSymlink{Path: o, Target: target})
 		default:
-			return nil, all.Bytes(), fmt.Errorf("%s isn't a regular file or a directory", o)
+			return nil, all.Bytes(), fmt.Errorf("%s isn't a regular file, a directory or a symlink", o)
 		}
 	}
 	return res, all.Bytes(), nil
@@ -241,12 +274,33 @@ func outputPaths(cmd *reapi.Command) []string {
 	return out
 }
 
-// storeTree stores the files under dir and a Tree message naming them,
+// fromRoot returns p as a slash path from root, which holds it.
+func fromRoot(root, p string) string {
+	r, err := filepath.Rel(root, p)
+	if err != nil {
+		return filepath.ToSlash(p)
+	}
+	return filepath.ToSlash(r)
+}
+
+// readLink returns the target of the symlink p, which is at the slash
+// path at of the input root, with slashes.
+func readLink(p, at string) (string, error) {
+	target, err := os.Readlink(p)
+	if err != nil {
+		return "", err
+	}
+	target = filepath.ToSlash(target)
+	return target, CheckLink(at, target)
+}
+
+// storeTree stores the files under dir, which is at the slash path at
+// of the input root, and a Tree message naming them and its symlinks,
 // and returns the Tree's digest.
-func (l *Local) storeTree(dir string) (reapi.Digest, error) {
+func (l *Local) storeTree(dir, at string) (reapi.Digest, error) {
 	tree := &reapi.Tree{}
-	var walk func(dir string) (*reapi.Directory, error)
-	walk = func(dir string) (*reapi.Directory, error) {
+	var walk func(dir, at string) (*reapi.Directory, error)
+	walk = func(dir, at string) (*reapi.Directory, error) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return nil, err
@@ -260,7 +314,7 @@ func (l *Local) storeTree(dir string) (reapi.Digest, error) {
 			}
 			switch {
 			case fi.IsDir():
-				sub, err := walk(p)
+				sub, err := walk(p, at+"/"+e.Name())
 				if err != nil {
 					return nil, err
 				}
@@ -272,22 +326,28 @@ func (l *Local) storeTree(dir string) (reapi.Digest, error) {
 					return nil, err
 				}
 				d.Files = append(d.Files, reapi.FileNode{Name: e.Name(), Digest: dg, Executable: fi.Mode()&0o111 != 0})
+			case fi.Mode()&os.ModeSymlink != 0:
+				target, err := readLink(p, at+"/"+e.Name())
+				if err != nil {
+					return nil, err
+				}
+				d.Symlinks = append(d.Symlinks, reapi.SymlinkNode{Name: e.Name(), Target: target})
 			default:
-				return nil, fmt.Errorf("%s isn't a regular file or a directory", e.Name())
+				return nil, fmt.Errorf("%s isn't a regular file, a directory or a symlink", e.Name())
 			}
 		}
 		return d, nil
 	}
-	root, err := walk(dir)
+	top, err := walk(dir, at)
 	if err != nil {
 		return reapi.Digest{}, err
 	}
-	tree.Root = root
+	tree.Root = top
 	return l.Store.Put(tree.Marshal())
 }
 
-// TreeFiles returns the files of the Tree stored as d, by their slash
-// paths from its root.
+// TreeFiles returns the files and symlinks of the Tree stored as d, by
+// their slash paths from its root.
 func TreeFiles(s *cas.Store, d reapi.Digest) ([]File, error) {
 	b, err := s.Read(d)
 	if err != nil {
@@ -298,8 +358,10 @@ func TreeFiles(s *cas.Store, d reapi.Digest) ([]File, error) {
 		return nil, err
 	}
 	var out []File
-	tree.Files(func(p string, n reapi.FileNode) {
+	tree.Walk(func(p string, n reapi.FileNode) {
 		out = append(out, File{Path: p, Digest: n.Digest, Executable: n.Executable})
+	}, func(p string, n reapi.SymlinkNode) {
+		out = append(out, File{Path: p, Link: n.Target})
 	})
 	return out, nil
 }

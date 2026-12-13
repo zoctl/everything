@@ -6,6 +6,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/reapi"
 	"github.com/zoctl/everything/internal/rpc"
+	"github.com/zoctl/everything/internal/zstd"
 )
 
 // Options are a Server's.
@@ -45,7 +47,7 @@ type Server struct {
 	seq      int
 	queue    []*execution
 	execs    map[string]*execution       // by name, until a while after they're done
-	running  map[reapi.Digest]*execution // by action, until they're done
+	running  map[reapi.Digest]*execution // by action cache key, until they're done
 	workers  map[*worker]bool
 	wake     chan struct{} // closed when the queue grows
 	lastTrim time.Time
@@ -133,31 +135,81 @@ func (s *Server) trim(now time.Time) {
 // MiB a gRPC client takes in one message unless told otherwise.
 const maxBatch = 4<<20 - 64<<10
 
-// emptyHash is the SHA-256 of nothing: a blob every store has.
-const emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+// functions are the digest functions blobs go by, and the length of
+// each one's hash in hex: what tells them apart where a request doesn't
+// say. SHA-1 and MD5 aren't among them, as blobs with the same hash can
+// be made for both.
+var functions = map[int32]int{reapi.SHA256: 64, reapi.SHA384: 96, reapi.SHA512: 128}
 
 // check refuses a digest that can't name a blob here.
 func check(d reapi.Digest) error {
 	if !cas.ValidHash(d.Hash) || d.Size < 0 {
-		return rpc.Errorf(rpc.InvalidArgument, "%q with size %d isn't a SHA-256 digest", d.Hash, d.Size)
+		return rpc.Errorf(rpc.InvalidArgument, "%q with size %d isn't a SHA-256, SHA-384 or SHA-512 digest", d.Hash, d.Size)
 	}
 	return nil
 }
 
-func checkFunc(f int32) error {
-	if f != 0 && f != reapi.SHA256 {
-		return rpc.Errorf(rpc.InvalidArgument, "digest function %d isn't supported: SHA-256 is", f)
+// checkFunc refuses a digest function that isn't one of functions, and
+// digests that aren't of the one a request names. A request needn't
+// name any.
+func checkFunc(f int32, ds ...reapi.Digest) error {
+	if f == 0 {
+		return nil
+	}
+	n, ok := functions[f]
+	if !ok {
+		return rpc.Errorf(rpc.InvalidArgument, "digest function %d isn't supported: SHA-256, SHA-384 and SHA-512 are", f)
+	}
+	for _, d := range ds {
+		if len(d.Hash) != n {
+			return rpc.Errorf(rpc.InvalidArgument, "%q isn't a digest of function %d, which the request names", d.Hash, f)
+		}
 	}
 	return nil
+}
+
+// reserved are the words a resource name is taken apart at, which no
+// part of an instance name may be.
+var reserved = map[string]bool{
+	"blobs": true, "uploads": true, "actions": true, "actionResults": true,
+	"operations": true, "capabilities": true, "compressed-blobs": true,
+}
+
+// checkInstance refuses an instance name that can't be told from the
+// rest of a resource name.
+func checkInstance(name string) error {
+	if name == "" {
+		return nil
+	}
+	if len(name) > 255 {
+		return rpc.Errorf(rpc.InvalidArgument, "an instance name of %d bytes is too long", len(name))
+	}
+	for _, part := range strings.Split(name, "/") {
+		if part == "" || reserved[part] {
+			return rpc.Errorf(rpc.InvalidArgument, "%q isn't an instance name: %q can't be a part of one", name, part)
+		}
+	}
+	return nil
+}
+
+// resultKey is what the action cache holds an action's result under.
+// Each instance has results of its own, so the key of any but the
+// unnamed one is a hash of both; blobs are everyone's, as a digest
+// names the same bytes whoever asks.
+func resultKey(instance string, action reapi.Digest) reapi.Digest {
+	if instance == "" {
+		return action
+	}
+	return reapi.Digest{Hash: reapi.DigestOf([]byte("instance\x00" + instance + "\x00" + action.Hash)).Hash, Size: action.Size}
 }
 
 func (s *Server) has(d reapi.Digest) bool {
-	return d.Size == 0 && d.Hash == emptyHash || s.store.Has(d)
+	return cas.Empty(d) || s.store.Has(d)
 }
 
 // blob returns a small blob, and whether the store has it.
 func (s *Server) blob(d reapi.Digest) ([]byte, bool) {
-	if d.Size == 0 && d.Hash == emptyHash {
+	if cas.Empty(d) {
 		return []byte{}, true
 	}
 	if !s.store.Has(d) {
@@ -172,7 +224,17 @@ func bad(err error) error {
 }
 
 func (s *Server) capabilities(ctx context.Context, req []byte) ([]byte, error) {
-	return (&reapi.Capabilities{Exec: true, UpdateActions: true, MaxBatch: maxBatch}).Marshal(), nil
+	instance, err := reapi.UnmarshalName(req)
+	if err != nil {
+		return nil, bad(err)
+	}
+	if err := checkInstance(instance); err != nil {
+		return nil, err
+	}
+	return (&reapi.Capabilities{
+		Exec: true, UpdateActions: true, MaxBatch: maxBatch,
+		Functions: []byte{reapi.SHA256, reapi.SHA384, reapi.SHA512}, Zstd: true,
+	}).Marshal(), nil
 }
 
 func (s *Server) findMissing(ctx context.Context, b []byte) ([]byte, error) {
@@ -180,7 +242,10 @@ func (s *Server) findMissing(ctx context.Context, b []byte) ([]byte, error) {
 	if err != nil {
 		return nil, bad(err)
 	}
-	if err := checkFunc(req.Func); err != nil {
+	if err := checkInstance(req.Instance); err != nil {
+		return nil, err
+	}
+	if err := checkFunc(req.Func, req.Digests...); err != nil {
 		return nil, err
 	}
 	var missing []reapi.Digest
@@ -204,6 +269,9 @@ func (s *Server) batchUpdate(ctx context.Context, b []byte) ([]byte, error) {
 	if err != nil {
 		return nil, bad(err)
 	}
+	if err := checkInstance(req.Instance); err != nil {
+		return nil, err
+	}
 	if err := checkFunc(req.Func); err != nil {
 		return nil, err
 	}
@@ -211,14 +279,24 @@ func (s *Server) batchUpdate(ctx context.Context, b []byte) ([]byte, error) {
 	for _, bl := range req.Blobs {
 		r := reapi.Blob{Digest: bl.Digest}
 		switch {
-		case check(bl.Digest) != nil:
-			r.Status = status(rpc.InvalidArgument, "not a SHA-256 digest")
-		case bl.Compressed:
-			r.Status = status(rpc.InvalidArgument, "compressed blobs aren't supported")
-		case reapi.DigestOf(bl.Data) != bl.Digest:
-			r.Status = status(rpc.InvalidArgument, "the data is %s, not %s", reapi.DigestOf(bl.Data), bl.Digest)
+		case check(bl.Digest) != nil || checkFunc(req.Func, bl.Digest) != nil:
+			r.Status = status(rpc.InvalidArgument, "not a digest of a function the request could name")
+		case bl.Compressor != 0 && bl.Compressor != reapi.ZSTD:
+			r.Status = status(rpc.InvalidArgument, "compressor %d isn't supported: zstd is", bl.Compressor)
+		case s.has(bl.Digest):
 		default:
-			if _, err := s.store.Put(bl.Data); err != nil {
+			var src io.Reader = bytes.NewReader(bl.Data)
+			if bl.Compressor == reapi.ZSTD {
+				src = inflate(src, bl.Digest.Size)
+			}
+			err := s.store.PutReader(src, bl.Digest)
+			var e *rpc.Error
+			switch {
+			case errors.As(err, &e):
+				r.Status = status(e.Code, "%s", e.Message)
+			case errors.Is(err, cas.ErrDigest):
+				r.Status = status(rpc.InvalidArgument, "%v", err)
+			case err != nil:
 				s.log("storing %s: %v", bl.Digest, err)
 				r.Status = status(rpc.Internal, "the blob couldn't be stored")
 			}
@@ -233,7 +311,10 @@ func (s *Server) batchRead(ctx context.Context, b []byte) ([]byte, error) {
 	if err != nil {
 		return nil, bad(err)
 	}
-	if err := checkFunc(req.Func); err != nil {
+	if err := checkInstance(req.Instance); err != nil {
+		return nil, err
+	}
+	if err := checkFunc(req.Func, req.Digests...); err != nil {
 		return nil, err
 	}
 	total := int64(0)
@@ -246,11 +327,16 @@ func (s *Server) batchRead(ctx context.Context, b []byte) ([]byte, error) {
 	if total > maxBatch {
 		return nil, rpc.Errorf(rpc.InvalidArgument, "%d bytes of blobs is too much for one call: ByteStream reads the big ones", total)
 	}
+	zstds := bytes.IndexByte(req.Compressors, reapi.ZSTD) >= 0
 	out := make([]reapi.Blob, 0, len(req.Digests))
 	for _, d := range req.Digests {
 		r := reapi.Blob{Digest: d}
 		if data, ok := s.blob(d); ok {
 			r.Data = data
+			// Compressed where the client takes that and it's less.
+			if z := deflate(data); zstds && len(z) < len(data) {
+				r.Data, r.Compressor = z, reapi.ZSTD
+			}
 		} else {
 			r.Status = status(rpc.NotFound, "no such blob")
 		}
@@ -269,6 +355,12 @@ func (s *Server) getTree(st *rpc.ServerStream) error {
 	req, err := reapi.UnmarshalGetTreeRequest(b)
 	if err != nil {
 		return bad(err)
+	}
+	if err := checkInstance(req.Instance); err != nil {
+		return err
+	}
+	if err := checkFunc(req.Func, req.Root); err != nil {
+		return err
 	}
 	if err := check(req.Root); err != nil {
 		return err
@@ -368,10 +460,10 @@ func (s *Server) complete(res *reapi.ActionResult) bool {
 	return true
 }
 
-// cached returns the action cache's result for an action as it was
-// stored, nil when there's none whose outputs are all still here.
-func (s *Server) cached(action reapi.Digest) []byte {
-	raw, err := s.store.ActionBytes(action)
+// cached returns the action cache's result under key as it was stored,
+// nil when there's none whose outputs are all still here.
+func (s *Server) cached(key reapi.Digest) []byte {
+	raw, err := s.store.ActionBytes(key)
 	if raw == nil || err != nil {
 		return nil
 	}
@@ -387,13 +479,16 @@ func (s *Server) getActionResult(ctx context.Context, b []byte) ([]byte, error) 
 	if err != nil {
 		return nil, bad(err)
 	}
-	if err := checkFunc(req.Func); err != nil {
+	if err := checkInstance(req.Instance); err != nil {
+		return nil, err
+	}
+	if err := checkFunc(req.Func, req.Action); err != nil {
 		return nil, err
 	}
 	if err := check(req.Action); err != nil {
 		return nil, err
 	}
-	raw := s.cached(req.Action)
+	raw := s.cached(resultKey(req.Instance, req.Action))
 	if raw == nil {
 		return nil, rpc.Errorf(rpc.NotFound, "no result for action %s", req.Action)
 	}
@@ -405,7 +500,10 @@ func (s *Server) updateActionResult(ctx context.Context, b []byte) ([]byte, erro
 	if err != nil {
 		return nil, bad(err)
 	}
-	if err := checkFunc(req.Func); err != nil {
+	if err := checkInstance(req.Instance); err != nil {
+		return nil, err
+	}
+	if err := checkFunc(req.Func, req.Action); err != nil {
 		return nil, err
 	}
 	if err := check(req.Action); err != nil {
@@ -417,53 +515,104 @@ func (s *Server) updateActionResult(ctx context.Context, b []byte) ([]byte, erro
 	if req.Result == nil {
 		req.Result = []byte{}
 	}
-	if err := s.store.PutActionBytes(req.Action, req.Result); err != nil {
+	if err := s.store.PutActionBytes(resultKey(req.Instance, req.Action), req.Result); err != nil {
 		s.log("storing the result of %s: %v", req.Action, err)
 		return nil, rpc.Errorf(rpc.Internal, "the result couldn't be stored")
 	}
 	return req.Result, nil
 }
 
+// inflated is a zstd frame being read, where what's wrong with it is
+// the client's doing.
+type inflated struct{ r io.Reader }
+
+func (i inflated) Read(p []byte) (int, error) {
+	n, err := i.r.Read(p)
+	var e *rpc.Error
+	if err != nil && err != io.EOF && !errors.As(err, &e) {
+		err = rpc.Errorf(rpc.InvalidArgument, "the data isn't a zstd frame: %v", err)
+	}
+	return n, err
+}
+
+// inflate reads the zstd frame r holds: a byte more than a blob of size
+// bytes at most, so one that's too long is seen and the rest isn't read.
+func inflate(r io.Reader, size int64) io.Reader {
+	return inflated{io.LimitReader(zstd.NewReader(r), size+1)}
+}
+
+// deflate returns data as a zstd frame.
+func deflate(data []byte) []byte {
+	var out bytes.Buffer
+	w := zstd.NewWriter(&out)
+	w.Write(data)
+	w.Close()
+	return out.Bytes()
+}
+
+// pieces sends what's written to it as the pieces of a read.
+type pieces struct {
+	st  *rpc.ServerStream
+	err error
+}
+
+func (p *pieces) Write(b []byte) (int, error) {
+	if p.err = p.st.Send(reapi.MarshalReadResponse(b)); p.err != nil {
+		return 0, p.err
+	}
+	return len(b), nil
+}
+
+// A blobName is a ByteStream resource name taken apart.
+type blobName struct {
+	instance string
+	digest   reapi.Digest
+	zstd     bool // the data goes over the wire compressed
+}
+
 // resource takes a ByteStream resource name apart: an instance name,
 // then blobs/<hash>/<size> for a read, uploads/<id>/blobs/<hash>/<size>
-// for a write, and after it whatever the client likes.
-func resource(name string, write bool) (reapi.Digest, error) {
+// for a write, compressed-blobs/zstd/ in place of blobs/ in either, and
+// after it whatever the client likes.
+func resource(name string, write bool) (blobName, error) {
+	var n blobName
+	wrong := rpc.Errorf(rpc.InvalidArgument, "%q isn't a blob's resource name", name)
 	parts := strings.Split(name, "/")
-	want := "blobs"
+	i := 0
+	for i < len(parts) && !reserved[parts[i]] {
+		i++
+	}
+	n.instance = strings.Join(parts[:i], "/")
+	if err := checkInstance(n.instance); err != nil {
+		return n, err
+	}
+	rest := parts[i:]
 	if write {
-		want = "uploads"
+		if len(rest) < 2 || rest[0] != "uploads" {
+			return n, wrong
+		}
+		rest = rest[2:]
 	}
-	for i, p := range parts {
-		switch {
-		case p == "compressed-blobs":
-			return reapi.Digest{}, rpc.Errorf(rpc.Unimplemented, "compressed blobs aren't supported")
-		case p != want:
-			continue
+	switch {
+	case len(rest) > 0 && rest[0] == "blobs":
+		rest = rest[1:]
+	case len(rest) > 1 && rest[0] == "compressed-blobs":
+		if rest[1] != "zstd" {
+			return n, rpc.Errorf(rpc.InvalidArgument, "compressor %q isn't supported: zstd is", rest[1])
 		}
-		rest := parts[i+1:]
-		if write {
-			if len(rest) < 2 {
-				break
-			}
-			if rest[1] == "compressed-blobs" {
-				return reapi.Digest{}, rpc.Errorf(rpc.Unimplemented, "compressed blobs aren't supported")
-			}
-			if rest[1] != "blobs" {
-				break
-			}
-			rest = rest[2:]
-		}
-		if len(rest) < 2 {
-			break
-		}
-		size, err := strconv.ParseInt(rest[1], 10, 64)
-		d := reapi.Digest{Hash: rest[0], Size: size}
-		if err != nil || check(d) != nil {
-			break
-		}
-		return d, nil
+		n.zstd, rest = true, rest[2:]
+	default:
+		return n, wrong
 	}
-	return reapi.Digest{}, rpc.Errorf(rpc.InvalidArgument, "%q isn't a blob's resource name", name)
+	if len(rest) < 2 {
+		return n, wrong
+	}
+	size, err := strconv.ParseInt(rest[1], 10, 64)
+	n.digest = reapi.Digest{Hash: rest[0], Size: size}
+	if err != nil || check(n.digest) != nil {
+		return n, wrong
+	}
+	return n, nil
 }
 
 func (s *Server) read(st *rpc.ServerStream) error {
@@ -475,50 +624,58 @@ func (s *Server) read(st *rpc.ServerStream) error {
 	if err != nil {
 		return bad(err)
 	}
-	d, err := resource(req.Resource, false)
+	name, err := resource(req.Resource, false)
 	if err != nil {
 		return err
 	}
+	d := name.digest
 	if req.Offset < 0 || req.Offset > d.Size || req.Limit < 0 {
 		return rpc.Errorf(rpc.OutOfRange, "offset %d and limit %d don't fit a blob of %d bytes", req.Offset, req.Limit, d.Size)
 	}
-	if d.Size == 0 && d.Hash == emptyHash {
-		return nil
+	// A compressed read's offset is into the blob as it is, and the
+	// frame holds everything from there on.
+	if name.zstd && req.Limit != 0 {
+		return rpc.Errorf(rpc.InvalidArgument, "a compressed read takes no limit")
 	}
-	f, err := s.store.Open(d)
-	if err != nil {
-		return rpc.Errorf(rpc.NotFound, "blob %s isn't in the store", d)
-	}
-	defer f.Close()
-	left := d.Size - req.Offset
-	if req.Limit > 0 {
-		left = min(left, req.Limit)
-	}
-	r := io.NewSectionReader(f, req.Offset, left)
-	buf := make([]byte, 1<<20)
-	for {
-		n, err := io.ReadFull(r, buf)
-		if n > 0 {
-			if err := st.Send(reapi.MarshalReadResponse(buf[:n])); err != nil {
-				return err
-			}
-		}
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return nil
-		}
+	var src io.Reader = strings.NewReader("")
+	if !cas.Empty(d) {
+		f, err := s.store.Open(d)
 		if err != nil {
-			s.log("reading %s: %v", d, err)
-			return rpc.Errorf(rpc.Internal, "the blob couldn't be read")
+			return rpc.Errorf(rpc.NotFound, "blob %s isn't in the store", d)
 		}
+		defer f.Close()
+		left := d.Size - req.Offset
+		if req.Limit > 0 {
+			left = min(left, req.Limit)
+		}
+		src = io.NewSectionReader(f, req.Offset, left)
 	}
+	out := &pieces{st: st}
+	if name.zstd {
+		w := zstd.NewWriter(out)
+		_, err = io.Copy(w, src)
+		if err == nil {
+			err = w.Close()
+		}
+	} else {
+		_, err = io.CopyBuffer(out, struct{ io.Reader }{src}, make([]byte, 1<<20))
+	}
+	switch {
+	case out.err != nil:
+		return out.err
+	case err != nil:
+		s.log("reading %s: %v", d, err)
+		return rpc.Errorf(rpc.Internal, "the blob couldn't be read")
+	}
+	return nil
 }
 
 // uploadReader reads the data of a ByteStream write: each piece where
-// the last ended, and no more of it than the blob's size.
+// the last ended, and no more of it than size.
 type uploadReader struct {
 	st     *rpc.ServerStream
 	first  *reapi.WriteRequest
-	size   int64
+	size   int64 // the blob's, or the most a frame holding it can be
 	offset int64
 	buf    []byte
 	done   bool
@@ -548,7 +705,7 @@ func (u *uploadReader) Read(p []byte) (int, error) {
 		}
 		u.offset += int64(len(req.Data))
 		if u.offset > u.size {
-			return 0, rpc.Errorf(rpc.InvalidArgument, "more data than the %d bytes the blob's name says", u.size)
+			return 0, rpc.Errorf(rpc.InvalidArgument, "more data than the %d bytes the blob's name allows", u.size)
 		}
 		u.buf, u.done = req.Data, req.Finish
 	}
@@ -566,19 +723,32 @@ func (s *Server) write(st *rpc.ServerStream) error {
 	if err != nil {
 		return bad(err)
 	}
-	d, err := resource(first.Resource, true)
+	name, err := resource(first.Resource, true)
 	if err != nil {
 		return err
 	}
-	// A blob that's here needs no more of the client's data.
+	d := name.digest
+	// A blob that's here needs no more of the client's data. A
+	// compressed write hears that as -1, as its count is of the frame.
 	if s.has(d) {
+		if name.zstd {
+			return st.Send(reapi.MarshalWritten(-1, false))
+		}
 		return st.Send(reapi.MarshalWritten(d.Size, false))
 	}
-	err = s.store.PutReader(&uploadReader{st: st, first: first, size: d.Size}, d)
+	up := &uploadReader{st: st, first: first, size: d.Size}
+	var src io.Reader = up
+	if name.zstd {
+		// A frame of data that doesn't shrink is a little more than the
+		// data, and no frame needs to be half as much again.
+		up.size = d.Size + d.Size/2 + 64<<10
+		src = inflate(up, d.Size)
+	}
+	err = s.store.PutReader(src, d)
 	var e *rpc.Error
 	switch {
 	case err == nil:
-		return st.Send(reapi.MarshalWritten(d.Size, false))
+		return st.Send(reapi.MarshalWritten(up.offset, false))
 	case errors.As(err, &e):
 		return err
 	case errors.Is(err, cas.ErrDigest):
@@ -595,10 +765,11 @@ func (s *Server) queryWriteStatus(ctx context.Context, b []byte) ([]byte, error)
 	if err != nil {
 		return nil, bad(err)
 	}
-	d, err := resource(name, true)
+	n, err := resource(name, true)
 	if err != nil {
 		return nil, err
 	}
+	d := n.digest
 	// Writes aren't resumed: one that didn't finish starts over.
 	if s.has(d) {
 		return reapi.MarshalWritten(d.Size, true), nil

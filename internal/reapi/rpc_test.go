@@ -82,9 +82,24 @@ func TestRPCMessages(t *testing.T) {
 		}
 	}
 
-	c := &Capabilities{Exec: true, UpdateActions: true, MaxBatch: 4 << 20}
+	c := &Capabilities{Exec: true, UpdateActions: true, MaxBatch: 4 << 20, Functions: []byte{SHA256, SHA512}, Zstd: true}
 	if got, err := UnmarshalCapabilities(c.Marshal()); err != nil || !reflect.DeepEqual(got, c) {
 		t.Errorf("ServerCapabilities = %+v, %v", got, err)
+	}
+	// No functions said is SHA-256.
+	if got, err := UnmarshalCapabilities((&Capabilities{}).Marshal()); err != nil || !reflect.DeepEqual(got, &Capabilities{Functions: []byte{SHA256}}) {
+		t.Errorf("ServerCapabilities of nothing = %+v, %v", got, err)
+	}
+	zr := &BlobsRequest{Instance: "i", Digests: []Digest{DigestOf(nil)}, Func: SHA256, Compressors: []byte{ZSTD}}
+	if got, err := UnmarshalBatchRead(zr.MarshalBatchRead()); err != nil || !reflect.DeepEqual(got, zr) {
+		t.Errorf("BatchReadBlobsRequest = %+v, %v", got, err)
+	}
+	zblobs := []Blob{{Digest: DigestOf(nil), Data: []byte("z"), Compressor: ZSTD}}
+	if got, err := UnmarshalBatchReadResponse(MarshalBatchReadResponse(zblobs)); err != nil || !reflect.DeepEqual(got, zblobs) {
+		t.Errorf("BatchReadBlobsResponse = %+v, %v", got, err)
+	}
+	if got, err := UnmarshalBatchUpdateBlobsRequest((&BatchUpdateBlobsRequest{Blobs: zblobs}).Marshal()); err != nil || !reflect.DeepEqual(got.Blobs, zblobs) {
+		t.Errorf("BatchUpdateBlobsRequest = %+v, %v", got, err)
 	}
 
 	rr := &ReadRequest{Resource: "i/blobs/" + d1.Hash + "/3", Offset: 1, Limit: 2}

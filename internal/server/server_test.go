@@ -564,14 +564,15 @@ func TestExecuteErrors(t *testing.T) {
 	if _, _, err := r.client.Execute(c, ad); rpc.Code(err) != rpc.FailedPrecondition || !strings.Contains(err.Error(), "fetching the inputs") {
 		t.Errorf("an input that isn't uploaded: %v", err)
 	}
-	// An input root with a symlink, which another client may send: the
-	// worker doesn't make them, and says so instead of leaving it out.
-	link := []byte{0x1a, 0x06, 0x0a, 0x01, 'l', 0x12, 0x01, 'f'} // symlinks { name: "l" target: "f" }
-	root = put(t, r.local, link)
-	ad = put(t, r.local, (&reapi.Action{CommandDigest: cmd, InputRootDigest: root}).Marshal())
-	r.client.Upload(c, r.local, []reapi.Digest{root, ad})
-	if _, _, err := r.client.Execute(c, ad); rpc.Code(err) != rpc.InvalidArgument || !strings.Contains(err.Error(), "symlinks") {
-		t.Errorf("an input root with a symlink: %v", err)
+	// Input roots with symlinks no worker makes: to an absolute path,
+	// which the capabilities rule out, and to outside the root.
+	for target, want := range map[string]string{"/etc/passwd": "relative", "../../x": "outside", "": "nothing"} {
+		root = put(t, r.local, (&reapi.Directory{Symlinks: []reapi.SymlinkNode{{Name: "l", Target: target}}}).Marshal())
+		ad = put(t, r.local, (&reapi.Action{CommandDigest: cmd, InputRootDigest: root}).Marshal())
+		r.client.Upload(c, r.local, []reapi.Digest{root, ad})
+		if _, _, err := r.client.Execute(c, ad); rpc.Code(err) != rpc.InvalidArgument || !strings.Contains(err.Error(), want) {
+			t.Errorf("an input root with a symlink to %q: %v", target, err)
+		}
 	}
 }
 

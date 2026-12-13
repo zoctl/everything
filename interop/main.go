@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -96,12 +97,16 @@ func client(addr string) {
 	caps, err := repb.NewCapabilitiesClient(conn).GetCapabilities(ctx, &repb.GetCapabilitiesRequest{})
 	must(err, "GetCapabilities")
 	cc, ec := caps.GetCacheCapabilities(), caps.GetExecutionCapabilities()
-	check(len(cc.GetDigestFunctions()) == 1 && cc.GetDigestFunctions()[0] == repb.DigestFunction_SHA256, "capabilities: digest functions %v", cc.GetDigestFunctions())
+	fns := cc.GetDigestFunctions()
+	check(len(fns) == 3 && fns[0] == repb.DigestFunction_SHA256 && fns[1] == repb.DigestFunction_SHA384 && fns[2] == repb.DigestFunction_SHA512, "capabilities: digest functions %v", fns)
 	check(cc.GetActionCacheUpdateCapabilities().GetUpdateEnabled(), "capabilities: action cache updates")
 	check(cc.GetMaxBatchTotalSizeBytes() > 0, "capabilities: max batch %d", cc.GetMaxBatchTotalSizeBytes())
 	check(ec.GetExecEnabled() && ec.GetDigestFunction() == repb.DigestFunction_SHA256, "capabilities: exec enabled, %v", ec.GetDigestFunction())
 	check(caps.GetHighApiVersion().GetMajor() == 2 && caps.GetLowApiVersion().GetMajor() == 2, "capabilities: api %v to %v", caps.GetLowApiVersion(), caps.GetHighApiVersion())
-	check(len(cc.GetSupportedCompressors()) == 0, "capabilities: no compressors")
+	check(len(cc.GetSupportedCompressors()) == 1 && cc.GetSupportedCompressors()[0] == repb.Compressor_ZSTD &&
+		len(cc.GetSupportedBatchUpdateCompressors()) == 1 && cc.GetSupportedBatchUpdateCompressors()[0] == repb.Compressor_ZSTD,
+		"capabilities: zstd, %v and in batches %v", cc.GetSupportedCompressors(), cc.GetSupportedBatchUpdateCompressors())
+	check(cc.GetSymlinkAbsolutePathStrategy() == repb.SymlinkAbsolutePathStrategy_DISALLOWED, "capabilities: symlinks to absolute paths are %v", cc.GetSymlinkAbsolutePathStrategy())
 
 	// CAS in batches.
 	a, b := []byte("blob a"), []byte("blob b, longer")
@@ -305,6 +310,128 @@ func client(addr string) {
 		dirs = append(dirs, m.GetDirectories()...)
 	}
 	check(len(dirs) == 2 && proto.Equal(dirs[0], root) && proto.Equal(dirs[1], sub), "GetTree: the root and its directory")
+
+	// Another digest function, by its enum or by the hash's length.
+	sum := sha512.Sum512(a)
+	d512 := &repb.Digest{Hash: hex.EncodeToString(sum[:]), SizeBytes: int64(len(a))}
+	up, err = cas.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{DigestFunction: repb.DigestFunction_SHA512, Requests: []*repb.BatchUpdateBlobsRequest_Request{{Digest: d512, Data: a}}})
+	check(err == nil && up.GetResponses()[0].GetStatus().GetCode() == 0, "BatchUpdateBlobs by SHA-512: %v", err)
+	missing, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{d512}})
+	check(err == nil && len(missing.GetMissingBlobDigests()) == 0, "FindMissingBlobs by SHA-512: %v", err)
+	_, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{BlobDigests: []*repb.Digest{d512}, DigestFunction: repb.DigestFunction_SHA384})
+	check(status.Code(err) == codes.InvalidArgument, "FindMissingBlobs of a SHA-512 digest as SHA-384: %v", err)
+	rd, err = cas.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{d512}, DigestFunction: repb.DigestFunction_SHA512})
+	check(err == nil && bytes.Equal(rd.GetResponses()[0].GetData(), a), "BatchReadBlobs by SHA-512: %v", err)
+
+	// Instances: one action cache each over the same blobs.
+	_, err = ac.UpdateActionResult(ctx, &repb.UpdateActionResultRequest{InstanceName: "team/a", ActionDigest: key, ActionResult: &repb.ActionResult{ExitCode: 9}})
+	must(err, "UpdateActionResult in an instance")
+	got, err = ac.GetActionResult(ctx, &repb.GetActionResultRequest{InstanceName: "team/a", ActionDigest: key})
+	check(err == nil && got.GetExitCode() == 9, "GetActionResult in an instance: %v", err)
+	got, err = ac.GetActionResult(ctx, &repb.GetActionResultRequest{ActionDigest: key})
+	check(err == nil && proto.Equal(got, res), "GetActionResult outside it: the result from before")
+	_, err = ac.GetActionResult(ctx, &repb.GetActionResultRequest{InstanceName: "team/b", ActionDigest: key})
+	check(status.Code(err) == codes.NotFound, "GetActionResult in another instance: %v", status.Code(err))
+	missing, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{InstanceName: "team/b", BlobDigests: []*repb.Digest{digest(a)}})
+	check(err == nil && len(missing.GetMissingBlobDigests()) == 0, "FindMissingBlobs in another instance: %v", err)
+	_, err = cas.FindMissingBlobs(ctx, &repb.FindMissingBlobsRequest{InstanceName: "team/blobs"})
+	check(status.Code(err) == codes.InvalidArgument, "an instance named with a reserved word: %v", status.Code(err))
+
+	// Compressed blobs. frame is data as the plainest zstd frame: its
+	// size, then one raw block.
+	frame := func(data []byte) []byte {
+		n := len(data)
+		return append([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x20, byte(n), byte(n<<3 | 1), byte(n >> 5), byte(n >> 13)}, data...)
+	}
+	isFrame := func(z []byte) bool { return len(z) > 4 && bytes.Equal(z[:4], []byte{0x28, 0xb5, 0x2f, 0xfd}) }
+	z1, z2 := []byte("a blob sent as zstd, in a batch"), []byte("a blob sent as zstd, in a write")
+	up, err = cas.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{Requests: []*repb.BatchUpdateBlobsRequest_Request{
+		{Digest: digest(z1), Data: frame(z1), Compressor: repb.Compressor_ZSTD},
+		{Digest: digest([]byte("not a frame")), Data: []byte("not a frame"), Compressor: repb.Compressor_ZSTD},
+		{Digest: digest([]byte("deflated")), Data: []byte("deflated"), Compressor: repb.Compressor_DEFLATE},
+	}})
+	must(err, "BatchUpdateBlobs of zstd")
+	rs = up.GetResponses()
+	check(len(rs) == 3 && rs[0].GetStatus().GetCode() == 0 && rs[1].GetStatus().GetCode() == int32(codes.InvalidArgument) && rs[2].GetStatus().GetCode() == int32(codes.InvalidArgument),
+		"BatchUpdateBlobs of zstd: statuses %v", rs)
+	zname := fmt.Sprintf("team/a/uploads/%s/compressed-blobs/zstd/%s/%d", "22222222-2222-4222-8222-222222222222", digest(z2).GetHash(), len(z2))
+	zwrite := func() (*bspb.WriteResponse, error) {
+		w, err := bs.Write(ctx)
+		must(err, "Write")
+		w.Send(&bspb.WriteRequest{ResourceName: zname, Data: frame(z2), FinishWrite: true})
+		return w.CloseAndRecv()
+	}
+	wr, err = zwrite()
+	check(err == nil && wr.GetCommittedSize() == int64(len(frame(z2))), "ByteStream.Write of zstd: %v, committed %d", err, wr.GetCommittedSize())
+	wr, err = zwrite()
+	check(err == nil && wr.GetCommittedSize() == -1, "ByteStream.Write of zstd that's there: %v, committed %d", err, wr.GetCommittedSize())
+	rd, err = cas.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{digest(z1), digest(z2)}, AcceptableCompressors: []repb.Compressor_Value{repb.Compressor_ZSTD}})
+	must(err, "BatchReadBlobs taking zstd")
+	zs := rd.GetResponses()
+	check(len(zs) == 2 && string(zs[0].GetData()) == string(z1) && string(zs[1].GetData()) == string(z2) && zs[0].GetCompressor() == repb.Compressor_IDENTITY,
+		"BatchReadBlobs: what came as zstd is the blobs")
+	zr, err := bs.Read(ctx, &bspb.ReadRequest{ResourceName: fmt.Sprintf("compressed-blobs/zstd/%s/%d", digest(z1).GetHash(), len(z1))})
+	must(err, "Read of zstd")
+	var zgot []byte
+	for {
+		m, err := zr.Recv()
+		if err == io.EOF {
+			break
+		}
+		must(err, "Read.Recv of zstd")
+		zgot = append(zgot, m.GetData()...)
+	}
+	check(isFrame(zgot) && bytes.Contains(zgot, z1[:8]), "ByteStream.Read of zstd: a frame of %d bytes", len(zgot))
+	// Something that shrinks: 1 MiB of one byte.
+	ones := bytes.Repeat([]byte{'1'}, 1<<20)
+	_, err = cas.BatchUpdateBlobs(ctx, &repb.BatchUpdateBlobsRequest{Requests: []*repb.BatchUpdateBlobsRequest_Request{{Digest: digest(ones), Data: ones}}})
+	must(err, "BatchUpdateBlobs")
+	rd, err = cas.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{digest(ones)}, AcceptableCompressors: []repb.Compressor_Value{repb.Compressor_ZSTD}})
+	must(err, "BatchReadBlobs taking zstd")
+	one := rd.GetResponses()[0]
+	check(one.GetCompressor() == repb.Compressor_ZSTD && isFrame(one.GetData()) && len(one.GetData()) < 1<<10, "BatchReadBlobs: 1 MiB of one byte as %v, %d bytes", one.GetCompressor(), len(one.GetData()))
+
+	// Symlinks, in an input root and in what an action makes.
+	linked := put(&repb.Directory{
+		Files:    []*repb.FileNode{{Name: "a.txt", Digest: digest(a)}},
+		Symlinks: []*repb.SymlinkNode{{Name: "gone", Target: "nowhere"}, {Name: "l", Target: "a.txt"}},
+	})
+	lcmd := &repb.Command{
+		Arguments:            []string{"/bin/sh", "-c", `test -L l && test -L gone && cat l > out.txt && ln -s out.txt made && mkdir dir && ln -s ../out.txt dir/up`},
+		EnvironmentVariables: []*repb.Command_EnvironmentVariable{{Name: "PATH", Value: "/usr/bin:/bin"}},
+		OutputPaths:          []string{"dir", "made", "out.txt"},
+	}
+	resp, _ = run(put(&repb.Action{CommandDigest: put(lcmd), InputRootDigest: linked, DoNotCache: true}))
+	ar = resp.GetResult()
+	check(resp.GetStatus().GetCode() == 0 && ar.GetExitCode() == 0, "Execute over symlinks: status %d %q, exit %d", resp.GetStatus().GetCode(), resp.GetStatus().GetMessage(), ar.GetExitCode())
+	check(len(ar.GetOutputSymlinks()) == 1 && ar.GetOutputSymlinks()[0].GetPath() == "made" && ar.GetOutputSymlinks()[0].GetTarget() == "out.txt", "Execute: an output symlink, %v", ar.GetOutputSymlinks())
+	check(len(ar.GetOutputFiles()) == 1 && ar.GetOutputFiles()[0].GetDigest().GetHash() == digest(a).GetHash(), "Execute: out.txt is what the link led to")
+	if len(ar.GetOutputDirectories()) == 1 {
+		rdr, err = cas.BatchReadBlobs(ctx, &repb.BatchReadBlobsRequest{Digests: []*repb.Digest{ar.GetOutputDirectories()[0].GetTreeDigest()}})
+		must(err, "BatchReadBlobs")
+		tree = &repb.Tree{}
+		must(proto.Unmarshal(rdr.GetResponses()[0].GetData(), tree), "the Tree")
+		ls := tree.GetRoot().GetSymlinks()
+		check(len(ls) == 1 && ls[0].GetName() == "up" && ls[0].GetTarget() == "../out.txt", "Execute: the Tree's symlink, %v", ls)
+	} else {
+		check(false, "Execute over symlinks: %d output directories", len(ar.GetOutputDirectories()))
+	}
+	abs := put(&repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "l", Target: "/etc/passwd"}}})
+	st, err = ex.Execute(ctx, &repb.ExecuteRequest{ActionDigest: put(&repb.Action{CommandDigest: put(lcmd), InputRootDigest: abs, DoNotCache: true})})
+	must(err, "Execute")
+	for {
+		op, err = st.Recv()
+		if err != nil || op.GetDone() {
+			break
+		}
+	}
+	ecode := status.Code(err)
+	if err == nil {
+		resp = &repb.ExecuteResponse{}
+		must(op.GetResponse().UnmarshalTo(resp), "the operation's response")
+		ecode = codes.Code(resp.GetStatus().GetCode())
+	}
+	check(ecode == codes.InvalidArgument, "Execute over a symlink to an absolute path: %s", ecode)
 	fmt.Println("PASS client")
 }
 

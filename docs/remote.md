@@ -176,10 +176,26 @@ ActionCache             GetActionResult, UpdateActionResult
 Execution               Execute, WaitExecution
 ```
 
-SHA-256 digests only, and no compressed blobs. An instance name is
-ignored: one server is one store. A worker makes files and directories
-from an input root and refuses one with symlinks, and an action whose
-out is a symlink fails.
+What it takes that a build here never sends:
+
+- Digests by SHA-256, SHA-384 or SHA-512, told apart by the request's
+  digest function or the length of the hash. A blob is its bytes under
+  one function: the same bytes under another are another upload. SHA-1
+  and MD5 are refused, since two blobs can be made with one digest.
+  Actions run with SHA-256 alone.
+- Instance names. Each has an action cache of its own, so one team's
+  results aren't another's, over one store of blobs. A build names its
+  instance after the address: `grpcs://host:8980/team/a`.
+- zstd blobs, in `compressed-blobs/zstd/` resource names and in batches.
+  The store keeps blobs as they are. What goes out is compressed by
+  matches alone, with no entropy coding: quick, and it saves less than
+  `zstd -1`. Other compressors are refused.
+- Symlinks in an input root and in what an action makes, with relative
+  targets that stay inside the root. A worker makes them as links and
+  reports the ones it finds as `output_symlinks` and in a directory's
+  `Tree`; one to an absolute path or out of the root fails the action.
+  An out that's a symlink is a link in the actions using it and in
+  `.everything/out`.
 
 Against another server, `-remote-cache` needs nothing beyond the API.
 `-remote-exec` needs workers that understand how an action names its

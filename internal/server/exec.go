@@ -33,7 +33,9 @@ const (
 // An execution is one action, queued, running or done.
 type execution struct {
 	name     string
+	instance string
 	action   reapi.Digest
+	key      reapi.Digest // in the action cache
 	platform reapi.Platform
 	archives []reapi.Archive
 	noCache  bool
@@ -95,7 +97,7 @@ func (e *execution) moved() {
 
 // prepare reads an action from the store: what it needs of a worker,
 // and the archives of its toolchains.
-func (s *Server) prepare(action reapi.Digest) (*execution, error) {
+func (s *Server) prepare(instance string, action reapi.Digest) (*execution, error) {
 	missing := func(what string, d reapi.Digest) error {
 		return rpc.Errorf(rpc.FailedPrecondition, "%s %s isn't in the store: upload an action's blobs before running it", what, d)
 	}
@@ -108,7 +110,7 @@ func (s *Server) prepare(action reapi.Digest) (*execution, error) {
 		return nil, rpc.Errorf(rpc.InvalidArgument, "blob %s isn't an Action: %v", action, err)
 	}
 	if check(a.CommandDigest) != nil || check(a.InputRootDigest) != nil {
-		return nil, rpc.Errorf(rpc.InvalidArgument, "action %s names a command or an input root that isn't a SHA-256 digest", action)
+		return nil, rpc.Errorf(rpc.InvalidArgument, "action %s names a command or an input root that isn't a digest", action)
 	}
 	raw, ok = s.blob(a.CommandDigest)
 	if !ok {
@@ -121,7 +123,10 @@ func (s *Server) prepare(action reapi.Digest) (*execution, error) {
 	if !s.has(a.InputRootDigest) {
 		return nil, missing("input root", a.InputRootDigest)
 	}
-	e := &execution{action: action, noCache: a.DoNotCache, platform: a.Platform, changed: make(chan struct{})}
+	e := &execution{
+		instance: instance, action: action, key: resultKey(instance, action),
+		noCache: a.DoNotCache, platform: a.Platform, changed: make(chan struct{}),
+	}
 	if len(e.platform) == 0 {
 		e.platform = cmd.Platform
 	}
@@ -152,18 +157,26 @@ func (s *Server) execute(st *rpc.ServerStream) error {
 	if err != nil {
 		return bad(err)
 	}
-	if err := checkFunc(req.Func); err != nil {
+	if err := checkInstance(req.Instance); err != nil {
+		return err
+	}
+	if err := checkFunc(req.Func, req.Action); err != nil {
 		return err
 	}
 	if err := check(req.Action); err != nil {
 		return err
 	}
-	e, err := s.prepare(req.Action)
+	// Workers name what they make by SHA-256, so an action's own blobs
+	// have to be too: a result in two functions is no use to its client.
+	if len(req.Action.Hash) != functions[reapi.SHA256] {
+		return rpc.Errorf(rpc.InvalidArgument, "action %s isn't a SHA-256 digest: actions run with SHA-256 alone, the cache takes the others", req.Action)
+	}
+	e, err := s.prepare(req.Instance, req.Action)
 	if err != nil {
 		return err
 	}
 	if !req.SkipCacheLookup && !e.noCache {
-		if raw := s.cached(req.Action); raw != nil {
+		if raw := s.cached(e.key); raw != nil {
 			return st.Send((&reapi.Operation{
 				Name: "operations/cached-" + req.Action.Hash, Stage: reapi.StageCompleted, Action: req.Action, Done: true,
 				Response: &reapi.ExecuteResponse{Result: raw, Cached: true},
@@ -171,7 +184,7 @@ func (s *Server) execute(st *rpc.ServerStream) error {
 		}
 	}
 	s.mu.Lock()
-	if old := s.running[req.Action]; old != nil && !e.noCache {
+	if old := s.running[e.key]; old != nil && !e.noCache {
 		e = old // the same action is on its way already
 	} else {
 		s.seq++
@@ -179,7 +192,7 @@ func (s *Server) execute(st *rpc.ServerStream) error {
 		e.stage, e.queued = reapi.StageQueued, time.Now()
 		s.execs[e.name] = e
 		if !e.noCache {
-			s.running[e.action] = e
+			s.running[e.key] = e
 		}
 		s.queue = append(s.queue, e)
 		s.woke()
@@ -249,8 +262,8 @@ func (s *Server) end(e *execution, resp *reapi.ExecuteResponse) {
 		return
 	}
 	e.response, e.stage, e.doneAt = resp, reapi.StageCompleted, time.Now()
-	if s.running[e.action] == e {
-		delete(s.running, e.action)
+	if s.running[e.key] == e {
+		delete(s.running, e.key)
 	}
 	for i, q := range s.queue {
 		if q == e {
@@ -415,7 +428,7 @@ func (s *Server) finish(e *execution, w *worker, done *reapi.Done) {
 		case !s.complete(res):
 			resp = failed(rpc.Internal, "worker %s named outputs it didn't upload", w.hello.Name)
 		case res.ExitCode == 0 && !e.noCache && !w.hello.Unsandboxed:
-			if err := s.store.PutActionBytes(e.action, done.Result); err != nil {
+			if err := s.store.PutActionBytes(e.key, done.Result); err != nil {
 				s.log("storing the result of %s: %v", e.action, err)
 			}
 		}

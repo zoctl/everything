@@ -2,7 +2,22 @@ package reapi
 
 import "time"
 
-// UnmarshalDirectory decodes a Directory, without its symlinks.
+// pair decodes a message of two strings, fields 1 and 2: a SymlinkNode
+// or an OutputSymlink.
+func pair(b []byte) (one, two string, err error) {
+	err = fields(b, func(num int, v uint64, data []byte) error {
+		switch num {
+		case 1:
+			one = string(data)
+		case 2:
+			two = string(data)
+		}
+		return nil
+	})
+	return one, two, err
+}
+
+// UnmarshalDirectory decodes a Directory.
 func UnmarshalDirectory(b []byte) (*Directory, error) {
 	d := &Directory{}
 	err := fields(b, func(num int, v uint64, data []byte) error {
@@ -38,7 +53,9 @@ func UnmarshalDirectory(b []byte) (*Directory, error) {
 			d.Directories = append(d.Directories, n)
 			return err
 		case 3:
-			d.Symlinks++
+			name, target, err := pair(data)
+			d.Symlinks = append(d.Symlinks, SymlinkNode{Name: name, Target: target})
+			return err
 		}
 		return nil
 	})
@@ -183,6 +200,13 @@ func UnmarshalTree(b []byte) (*Tree, error) {
 // Files calls f with every file in t, by its slash path from the root.
 // A directory t doesn't hold counts as empty.
 func (t *Tree) Files(f func(path string, n FileNode)) {
+	t.Walk(f, func(string, SymlinkNode) {})
+}
+
+// Walk calls file with every file in t and link with every symlink, by
+// their slash paths from the root. A directory t doesn't hold counts as
+// empty.
+func (t *Tree) Walk(file func(path string, n FileNode), link func(path string, n SymlinkNode)) {
 	byDigest := map[Digest]*Directory{}
 	for _, c := range t.Children {
 		byDigest[DigestOf(c.Marshal())] = c
@@ -193,7 +217,10 @@ func (t *Tree) Files(f func(path string, n FileNode)) {
 			return
 		}
 		for _, n := range d.Files {
-			f(prefix+n.Name, n)
+			file(prefix+n.Name, n)
+		}
+		for _, n := range d.Symlinks {
+			link(prefix+n.Name, n)
 		}
 		for _, sub := range d.Directories {
 			walk(prefix+sub.Name+"/", byDigest[sub.Digest], depth+1)

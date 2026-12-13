@@ -44,13 +44,18 @@ type DirectoryNode struct {
 	Digest Digest
 }
 
+// A SymlinkNode is a symlink in a Directory. Target is as the link has
+// it: relative to the link's directory, with slashes.
+type SymlinkNode struct {
+	Name   string
+	Target string
+}
+
 // A Directory is one level of an input tree, each list sorted by name.
 type Directory struct {
 	Files       []FileNode
 	Directories []DirectoryNode
-	// Symlinks is how many symlinks a decoded Directory had. They
-	// aren't kept, and Marshal writes none.
-	Symlinks int
+	Symlinks    []SymlinkNode
 }
 
 // An EnvVar is one of a Command's environment variables.
@@ -104,6 +109,13 @@ type OutputDirectory struct {
 	Tree Digest
 }
 
+// An OutputSymlink is a symlink an action made, to a file, a directory
+// or nothing, its path relative to the working directory.
+type OutputSymlink struct {
+	Path   string
+	Target string
+}
+
 // A Tree is a directory and every directory below it.
 type Tree struct {
 	Root     *Directory
@@ -114,6 +126,7 @@ type Tree struct {
 type ActionResult struct {
 	OutputFiles       []OutputFile
 	OutputDirectories []OutputDirectory
+	OutputSymlinks    []OutputSymlink
 	ExitCode          int32
 	StdoutDigest      Digest
 	StderrDigest      Digest
@@ -192,6 +205,12 @@ func (d *Directory) Marshal() []byte {
 		de.bytes(2, sub.Digest.Marshal())
 		e.bytes(2, de)
 	}
+	for _, l := range d.Symlinks {
+		var le enc
+		le.str(1, l.Name)
+		le.str(2, l.Target)
+		e.bytes(3, le)
+	}
 	return e
 }
 
@@ -265,6 +284,12 @@ func (r *ActionResult) Marshal() []byte {
 	e.varint(4, uint64(int64(r.ExitCode)))
 	e.digest(6, r.StdoutDigest)
 	e.digest(8, r.StderrDigest)
+	for _, l := range r.OutputSymlinks {
+		var le enc
+		le.str(1, l.Path)
+		le.str(2, l.Target)
+		e.bytes(12, le)
+	}
 	if e == nil {
 		// Not nil, which is no result at all where one is embedded.
 		return []byte{}
@@ -340,6 +365,7 @@ func UnmarshalDigest(b []byte) (Digest, error) {
 // this package doesn't hold.
 func UnmarshalActionResult(b []byte) (*ActionResult, error) {
 	r := &ActionResult{}
+	var old []OutputSymlink
 	err := fields(b, func(num int, v uint64, data []byte) error {
 		var err error
 		switch num {
@@ -377,11 +403,24 @@ func UnmarshalActionResult(b []byte) (*ActionResult, error) {
 			r.StdoutDigest, err = UnmarshalDigest(data)
 		case 8:
 			r.StderrDigest, err = UnmarshalDigest(data)
+		case 10, 11:
+			// What clients older than output_symlinks send, and newer
+			// ones beside it.
+			var l OutputSymlink
+			l.Path, l.Target, err = pair(data)
+			old = append(old, l)
+		case 12:
+			var l OutputSymlink
+			l.Path, l.Target, err = pair(data)
+			r.OutputSymlinks = append(r.OutputSymlinks, l)
 		}
 		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(r.OutputSymlinks) == 0 {
+		r.OutputSymlinks = old
 	}
 	return r, nil
 }

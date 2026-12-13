@@ -248,8 +248,7 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 		for _, o := range n.outs {
 			rp := path.Join(n.dir, o)
 			dst := filepath.Join(opts.Out, filepath.FromSlash(rp))
-			of := n.result[rp]
-			if err := r.place(File{Digest: of.Digest, Executable: of.Executable}, dst); err != nil {
+			if err := r.place(n.result[rp], dst); err != nil {
 				return outs, err
 			}
 			outs = append(outs, dst)
@@ -357,8 +356,9 @@ func (r *runner) run(ctx context.Context, n *node) Event {
 				files = append(files, f)
 			}
 		case in.from != nil:
-			of := in.from.result[in.path]
-			files = append(files, File{Path: in.path, Digest: of.Digest, Executable: of.Executable})
+			f := in.from.result[in.path]
+			f.Path = in.path
+			files = append(files, f)
 		default:
 			f, err := r.source(in.src)
 			if err != nil {
@@ -468,7 +468,9 @@ func (r *runner) localRun(ctx context.Context, n *node, cmd *reapi.Command, file
 // then fetches what it made.
 func (r *runner) remoteRun(ctx context.Context, n *node, key reapi.Digest, blobs []reapi.Digest, files []File) (*reapi.ActionResult, []byte, error) {
 	for _, f := range files {
-		blobs = append(blobs, f.Digest)
+		if f.Link == "" {
+			blobs = append(blobs, f.Digest)
+		}
 	}
 	if err := r.remote.Upload(ctx, r.store, blobs); err != nil {
 		return nil, nil, fmt.Errorf("uploading its inputs: %w", err)
@@ -571,7 +573,9 @@ func (r *runner) download(ctx context.Context, res *reapi.ActionResult) error {
 			return err
 		}
 		for _, f := range files {
-			ds = append(ds, f.Digest)
+			if f.Link == "" {
+				ds = append(ds, f.Digest)
+			}
 		}
 	}
 	return r.remote.Download(ctx, r.store, ds)
@@ -590,7 +594,9 @@ func (r *runner) share(ctx context.Context, key reapi.Digest, res *reapi.ActionR
 			return err
 		}
 		for _, f := range files {
-			ds = append(ds, f.Digest)
+			if f.Link == "" {
+				ds = append(ds, f.Digest)
+			}
 		}
 	}
 	for _, d := range []reapi.Digest{res.StdoutDigest, res.StderrDigest} {
@@ -636,7 +642,7 @@ func (r *runner) complete(res *reapi.ActionResult) bool {
 			return false
 		}
 		for _, f := range files {
-			if !r.store.Has(f.Digest) {
+			if f.Link == "" && !r.store.Has(f.Digest) {
 				return false
 			}
 		}
@@ -649,6 +655,9 @@ func (n *node) check(res *reapi.ActionResult) error {
 	files, dirs := map[string]bool{}, map[string]bool{}
 	for _, f := range res.OutputFiles {
 		files[f.Path] = true
+	}
+	for _, l := range res.OutputSymlinks {
+		files[l.Path] = true
 	}
 	for _, d := range res.OutputDirectories {
 		dirs[d.Path] = true
@@ -674,9 +683,12 @@ func (n *node) check(res *reapi.ActionResult) error {
 
 // setResult keeps what n made for the actions using it.
 func (n *node) setResult(s *cas.Store, res *reapi.ActionResult) error {
-	n.result = map[string]reapi.OutputFile{}
+	n.result = map[string]File{}
 	for _, f := range res.OutputFiles {
-		n.result[path.Join(n.dir, f.Path)] = f
+		n.result[path.Join(n.dir, f.Path)] = File{Digest: f.Digest, Executable: f.Executable}
+	}
+	for _, l := range res.OutputSymlinks {
+		n.result[path.Join(n.dir, l.Path)] = File{Link: l.Target}
 	}
 	n.dirs = map[string][]File{}
 	for _, d := range res.OutputDirectories {
@@ -697,7 +709,11 @@ func (r *runner) place(f File, dst string) error {
 	}
 	tmp := fmt.Sprintf("%s.tmp%d", dst, os.Getpid())
 	removeAll(tmp)
-	if err := r.store.Link(f.Digest, tmp, f.Executable); err != nil {
+	if f.Link != "" {
+		if err := os.Symlink(filepath.FromSlash(f.Link), tmp); err != nil {
+			return err
+		}
+	} else if err := r.store.Link(f.Digest, tmp, f.Executable); err != nil {
 		return err
 	}
 	if fi, err := os.Lstat(dst); err == nil && fi.IsDir() {
@@ -727,6 +743,12 @@ func (r *runner) placeDir(files []File, dst string) error {
 		p := filepath.Join(tmp, filepath.FromSlash(f.Path))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return err
+		}
+		if f.Link != "" {
+			if err := os.Symlink(filepath.FromSlash(f.Link), p); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := r.store.Link(f.Digest, p, f.Executable); err != nil {
 			return err

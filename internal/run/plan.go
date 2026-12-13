@@ -50,8 +50,8 @@ type node struct {
 
 	done   chan struct{}
 	ok     bool
-	result map[string]reapi.OutputFile // by input root path
-	dirs   map[string][]File           // its out_dirs' files, by input root path
+	result map[string]File   // its outs, by input root path
+	dirs   map[string][]File // its out_dirs' files, by input root path
 }
 
 // planner turns targets into actions.

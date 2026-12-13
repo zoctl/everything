@@ -1,13 +1,16 @@
 // Package cas is the local cache: blobs by SHA-256 under cas/, read-only,
-// and action results by action digest under ac/. Writes go through tmp/
+// and action results by action digest under ac/. A server's store also
+// holds blobs by SHA-384 and SHA-512, which other clients name them by. Writes go through tmp/
 // and a rename, so concurrent builds sharing one cache see whole files.
 package cas
 
 import (
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -38,8 +41,8 @@ func Open(dir string) (*Store, error) {
 func (s *Store) Dir() string { return s.dir }
 
 // path is where the blob or result d names is. A digest from outside
-// that isn't a SHA-256 names a file that's never there, not one
-// somewhere else.
+// that isn't a hash names a file that's never there, not one somewhere
+// else.
 func (s *Store) path(kind string, d reapi.Digest) string {
 	if !ValidHash(d.Hash) {
 		return filepath.Join(s.dir, kind, "invalid", "none")
@@ -253,15 +256,19 @@ func (s *Store) Open(d reapi.Digest) (*os.File, error) {
 // ErrDigest is a blob that isn't what its digest says.
 var ErrDigest = errors.New("the blob doesn't match its digest")
 
-// PutReader stores what r holds as the blob want, which it has to be:
-// ErrDigest otherwise, and nothing is stored.
+// PutReader stores what r holds as the blob want, which it has to be by
+// the function want's hash is of: ErrDigest otherwise, and nothing is
+// stored.
 func (s *Store) PutReader(r io.Reader, want reapi.Digest) error {
 	tmp, err := os.CreateTemp(filepath.Join(s.dir, "tmp"), "blob")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	h := sha256.New()
+	h := NewHash(want.Hash)
+	if h == nil {
+		return fmt.Errorf("%w: %q isn't a hash", ErrDigest, want.Hash)
+	}
 	n, err := io.Copy(io.MultiWriter(tmp, h), r)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
@@ -278,7 +285,7 @@ func (s *Store) PutReader(r io.Reader, want reapi.Digest) error {
 	return s.place(tmp.Name(), s.path("cas", want))
 }
 
-// Sized returns the digest of the blob whose SHA-256 is hash, when the
+// Sized returns the digest of the blob whose hash is hash, when the
 // store has it.
 func (s *Store) Sized(hash string) (reapi.Digest, bool) {
 	if !ValidHash(hash) {
@@ -293,10 +300,14 @@ func (s *Store) Sized(hash string) (reapi.Digest, bool) {
 	return d, true
 }
 
-// ValidHash reports whether hash is a SHA-256 in lower-case hex, which
-// is what a digest from outside has to be before it names a file here.
+// ValidHash reports whether hash is a SHA-256, SHA-384 or SHA-512 in
+// lower-case hex, which is what a digest from outside has to be before
+// it names a file here. They differ in length, so one never names
+// another's file.
 func ValidHash(hash string) bool {
-	if len(hash) != sha256.Size*2 {
+	switch len(hash) {
+	case sha256.Size * 2, sha512.Size384 * 2, sha512.Size * 2:
+	default:
 		return false
 	}
 	for i := 0; i < len(hash); i++ {
@@ -305,4 +316,24 @@ func ValidHash(hash string) bool {
 		}
 	}
 	return true
+}
+
+// NewHash returns the function like is a hash of, by its length: nil
+// when it's none of them.
+func NewHash(like string) hash.Hash {
+	switch len(like) {
+	case sha256.Size * 2:
+		return sha256.New()
+	case sha512.Size384 * 2:
+		return sha512.New384()
+	case sha512.Size * 2:
+		return sha512.New()
+	}
+	return nil
+}
+
+// Empty reports whether d is the digest of nothing, which needs no file.
+func Empty(d reapi.Digest) bool {
+	h := NewHash(d.Hash)
+	return d.Size == 0 && h != nil && hex.EncodeToString(h.Sum(nil)) == d.Hash
 }

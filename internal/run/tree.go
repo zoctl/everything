@@ -12,11 +12,19 @@ import (
 // dirTree is an input root being put together.
 type dirTree struct {
 	files map[string]reapi.FileNode
+	links map[string]reapi.SymlinkNode
 	dirs  map[string]*dirTree
 }
 
 func newDirTree() *dirTree {
-	return &dirTree{files: map[string]reapi.FileNode{}, dirs: map[string]*dirTree{}}
+	return &dirTree{files: map[string]reapi.FileNode{}, links: map[string]reapi.SymlinkNode{}, dirs: map[string]*dirTree{}}
+}
+
+// taken reports whether name is a file or a symlink of d.
+func (d *dirTree) taken(name string) bool {
+	_, file := d.files[name]
+	_, link := d.links[name]
+	return file || link
 }
 
 // mkdir returns the directory at the slash path p, making what's missing.
@@ -26,7 +34,7 @@ func (d *dirTree) mkdir(p string) (*dirTree, error) {
 	}
 	cur := d
 	for i, name := range strings.Split(p, "/") {
-		if _, ok := cur.files[name]; ok {
+		if cur.taken(name) {
 			return nil, fmt.Errorf("%s is a file and a directory in the inputs", strings.Join(strings.Split(p, "/")[:i+1], "/"))
 		}
 		next := cur.dirs[name]
@@ -56,6 +64,16 @@ func buildTree(s *cas.Store, files []File, dirs []string) (reapi.Digest, []reapi
 		if d.dirs[name] != nil {
 			return reapi.Digest{}, nil, fmt.Errorf("%s is a file and a directory in the inputs", f.Path)
 		}
+		// The same path again replaces what it was.
+		delete(d.files, name)
+		delete(d.links, name)
+		if f.Link != "" {
+			if err := CheckLink(f.Path, f.Link); err != nil {
+				return reapi.Digest{}, nil, err
+			}
+			d.links[name] = reapi.SymlinkNode{Name: name, Target: f.Link}
+			continue
+		}
 		d.files[name] = reapi.FileNode{Name: name, Digest: f.Digest, Executable: f.Executable}
 	}
 	for _, p := range dirs {
@@ -79,6 +97,9 @@ func (d *dirTree) store(s *cas.Store, all *[]reapi.Digest) (reapi.Digest, error)
 			return reapi.Digest{}, err
 		}
 		msg.Directories = append(msg.Directories, reapi.DirectoryNode{Name: name, Digest: dg})
+	}
+	for _, name := range sortedKeys(d.links) {
+		msg.Symlinks = append(msg.Symlinks, d.links[name])
 	}
 	dg, err := s.Put(msg.Marshal())
 	*all = append(*all, dg)

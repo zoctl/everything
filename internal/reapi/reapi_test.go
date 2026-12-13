@@ -27,6 +27,8 @@ func TestWire(t *testing.T) {
 			Files:       []FileNode{{Name: "f", Digest: d, Executable: true}},
 			Directories: []DirectoryNode{{Name: "d", Digest: d}},
 		}).Marshal(), "0a0e0a016612070a026162" + "10ac022001" + "120c0a016412070a026162" + "10ac02"},
+		{"symlinks", (&Directory{Symlinks: []SymlinkNode{{Name: "l", Target: "f"}}}).Marshal(), "1a060a016c120166"},
+		{"output symlinks", (&ActionResult{OutputSymlinks: []OutputSymlink{{Path: "l", Target: "f"}}}).Marshal(), "62060a016c120166"},
 		{"command", (&Command{
 			Arguments:        []string{"sh", ""},
 			Env:              []EnvVar{{Name: "A", Value: ""}},
@@ -51,9 +53,10 @@ func TestActionResultRoundTrip(t *testing.T) {
 			{Path: "bin/x", Digest: DigestOf([]byte("x")), Executable: true},
 			{Path: "y.txt", Digest: DigestOf(nil)},
 		},
-		ExitCode:     3,
-		StdoutDigest: DigestOf([]byte("out")),
-		StderrDigest: DigestOf([]byte("err")),
+		OutputSymlinks: []OutputSymlink{{Path: "l", Target: "bin/x"}, {Path: "to/dir", Target: "../bin"}},
+		ExitCode:       3,
+		StdoutDigest:   DigestOf([]byte("out")),
+		StderrDigest:   DigestOf([]byte("err")),
 	}
 	got, err := UnmarshalActionResult(r.Marshal())
 	if err != nil {
@@ -61,6 +64,17 @@ func TestActionResultRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, r) {
 		t.Errorf("round trip = %+v, want %+v", got, r)
+	}
+	// What older servers send instead: output_file_symlinks and
+	// output_directory_symlinks. Beside output_symlinks they're the
+	// same links again.
+	old := []byte{0x52, 0x06, 0x0a, 0x01, 'a', 0x12, 0x01, 'f', 0x5a, 0x06, 0x0a, 0x01, 'b', 0x12, 0x01, 'd'}
+	if got, err := UnmarshalActionResult(old); err != nil || !reflect.DeepEqual(got.OutputSymlinks, []OutputSymlink{{Path: "a", Target: "f"}, {Path: "b", Target: "d"}}) {
+		t.Errorf("the older symlink fields = %+v, %v", got, err)
+	}
+	both := append(old, 0x62, 0x06, 0x0a, 0x01, 'a', 0x12, 0x01, 'f')
+	if got, err := UnmarshalActionResult(both); err != nil || !reflect.DeepEqual(got.OutputSymlinks, []OutputSymlink{{Path: "a", Target: "f"}}) {
+		t.Errorf("both symlink fields = %+v, %v", got, err)
 	}
 	if _, err := UnmarshalActionResult([]byte{0x12, 0x05, 0x0a}); err == nil {
 		t.Error("truncated message decoded")
@@ -72,6 +86,7 @@ func TestDecode(t *testing.T) {
 	dir := &Directory{
 		Files:       []FileNode{{Name: "a", Digest: d}, {Name: "b", Digest: d, Executable: true}},
 		Directories: []DirectoryNode{{Name: "sub", Digest: d}},
+		Symlinks:    []SymlinkNode{{Name: "l", Target: "sub/x"}},
 	}
 	gotDir, err := UnmarshalDirectory(dir.Marshal())
 	if err != nil || !reflect.DeepEqual(gotDir, dir) {
@@ -97,7 +112,7 @@ func TestDecode(t *testing.T) {
 
 func TestTree(t *testing.T) {
 	x, y := DigestOf([]byte("x")), DigestOf([]byte("y"))
-	deep := &Directory{Files: []FileNode{{Name: "y", Digest: y, Executable: true}}}
+	deep := &Directory{Files: []FileNode{{Name: "y", Digest: y, Executable: true}}, Symlinks: []SymlinkNode{{Name: "l", Target: "y"}}}
 	sub := &Directory{Directories: []DirectoryNode{{Name: "deep", Digest: DigestOf(deep.Marshal())}}}
 	tree := &Tree{
 		Root: &Directory{
@@ -114,6 +129,11 @@ func TestTree(t *testing.T) {
 	got.Files(func(p string, n FileNode) { files[p] = n.Executable })
 	if want := map[string]bool{"x": false, "sub/deep/y": true}; !reflect.DeepEqual(files, want) {
 		t.Errorf("files = %v, want %v", files, want)
+	}
+	links := map[string]string{}
+	got.Walk(func(string, FileNode) {}, func(p string, n SymlinkNode) { links[p] = n.Target })
+	if want := map[string]string{"sub/deep/l": "y"}; !reflect.DeepEqual(links, want) {
+		t.Errorf("symlinks = %v, want %v", links, want)
 	}
 	r := &ActionResult{OutputDirectories: []OutputDirectory{{Path: "d", Tree: x}}}
 	back, err := UnmarshalActionResult(r.Marshal())

@@ -348,7 +348,9 @@ func (w *Worker) execute(ctx context.Context, job *reapi.Job) (*reapi.ActionResu
 			return nil, nil, err
 		}
 		for _, f := range made {
-			blobs = append(blobs, f.Digest)
+			if f.Link == "" {
+				blobs = append(blobs, f.Digest)
+			}
 		}
 	}
 	if err := w.client.Upload(ctx, w.store, blobs); err != nil {
@@ -398,12 +400,19 @@ func (w *Worker) inputs(ctx context.Context, root reapi.Digest) ([]run.File, []s
 				}
 				dir = *d
 			}
-			if dir.Symlinks > 0 {
-				// Leaving them out would run the action on another
-				// input root than the one its digest names.
-				return nil, nil, failf(rpc.InvalidArgument, "the input root has symlinks in %q, which this worker doesn't make", "/"+it.path)
+			for _, l := range dir.Symlinks {
+				if !validName(l.Name) {
+					return nil, nil, failf(rpc.InvalidArgument, "the input root has a symlink named %q", l.Name)
+				}
+				f := run.File{Path: path.Join(it.path, l.Name), Link: l.Target}
+				// What the capabilities say: no absolute targets. One
+				// that leaves the root is no better.
+				if err := run.CheckLink(f.Path, f.Link); err != nil {
+					return nil, nil, failf(rpc.InvalidArgument, "the input root: %v", err)
+				}
+				files = append(files, f)
 			}
-			if len(dir.Files) == 0 && len(dir.Directories) == 0 && it.path != "" {
+			if len(dir.Files) == 0 && len(dir.Directories) == 0 && len(dir.Symlinks) == 0 && it.path != "" {
 				empty = append(empty, it.path)
 			}
 			for _, f := range dir.Files {

@@ -21,8 +21,16 @@ const (
 	MethodQueryWriteStatus   = "/google.bytestream.ByteStream/QueryWriteStatus"
 )
 
-// SHA256 is DigestFunction.SHA256, the only one here.
-const SHA256 = 1
+// The DigestFunction values a server here takes. Actions run with
+// SHA-256 alone, which is all this client speaks.
+const (
+	SHA256 = 1
+	SHA384 = 5
+	SHA512 = 6
+)
+
+// ZSTD is Compressor.ZSTD.
+const ZSTD = 1
 
 // The stages of an execution.
 const (
@@ -76,10 +84,12 @@ func UnmarshalStatus(b []byte) (Status, error) {
 
 // A BlobsRequest is a FindMissingBlobsRequest or a BatchReadBlobsRequest:
 // an instance and digests. Func is the digest function, 0 when unsaid.
+// Compressors are the ones a read takes blobs in, besides none.
 type BlobsRequest struct {
-	Instance string
-	Digests  []Digest
-	Func     int32
+	Instance    string
+	Digests     []Digest
+	Func        int32
+	Compressors []byte
 }
 
 func (r *BlobsRequest) marshal(funcField int) []byte {
@@ -96,7 +106,13 @@ func (r *BlobsRequest) marshal(funcField int) []byte {
 func (r *BlobsRequest) MarshalFindMissing() []byte { return r.marshal(3) }
 
 // MarshalBatchRead encodes r as a BatchReadBlobsRequest.
-func (r *BlobsRequest) MarshalBatchRead() []byte { return r.marshal(4) }
+func (r *BlobsRequest) MarshalBatchRead() []byte {
+	e := enc(r.marshal(4))
+	if len(r.Compressors) > 0 {
+		e.bytes(3, r.Compressors)
+	}
+	return e
+}
 
 func unmarshalBlobsRequest(b []byte, funcField int) (*BlobsRequest, error) {
 	r := &BlobsRequest{}
@@ -110,6 +126,8 @@ func unmarshalBlobsRequest(b []byte, funcField int) (*BlobsRequest, error) {
 			return err
 		case num == funcField:
 			r.Func = int32(v)
+		case num == 3:
+			r.Compressors = append(r.Compressors, enums(v, data)...)
 		}
 		return nil
 	})
@@ -142,13 +160,13 @@ func UnmarshalMissing(b []byte) ([]Digest, error) {
 }
 
 // A Blob is one blob of a batch: its data in a request or a read's
-// response, its status in a response. Compressed says the data isn't
-// the blob as it is, which nothing here reads.
+// response, its status in a response. Compressor is what the data went
+// through, 0 for the blob as it is.
 type Blob struct {
 	Digest     Digest
 	Data       []byte
 	Status     Status
-	Compressed bool
+	Compressor int32
 }
 
 // A BatchUpdateBlobsRequest sends blobs.
@@ -165,6 +183,7 @@ func (r *BatchUpdateBlobsRequest) Marshal() []byte {
 		var be enc
 		be.msg(1, b.Digest.Marshal())
 		be.data(2, b.Data)
+		be.varint(3, uint64(b.Compressor))
 		e.msg(2, be)
 	}
 	e.varint(5, uint64(r.Func))
@@ -187,7 +206,7 @@ func UnmarshalBatchUpdateBlobsRequest(b []byte) (*BatchUpdateBlobsRequest, error
 				case 2:
 					bl.Data = data
 				case 3:
-					bl.Compressed = v != 0
+					bl.Compressor = int32(v)
 				}
 				return err
 			})
@@ -223,6 +242,7 @@ func MarshalBatchReadResponse(blobs []Blob) []byte {
 		be.msg(1, b.Digest.Marshal())
 		be.data(2, b.Data)
 		be.msg(3, b.Status.Marshal())
+		be.varint(4, uint64(b.Compressor))
 		e.msg(1, be)
 	}
 	return e
@@ -245,7 +265,7 @@ func unmarshalBatchResponse(b []byte, statusField int) ([]Blob, error) {
 			case num == 2:
 				bl.Data = data
 			case num == 4:
-				bl.Compressed = v != 0
+				bl.Compressor = int32(v)
 			}
 			return err
 		})
@@ -557,6 +577,11 @@ type Capabilities struct {
 	Exec          bool
 	UpdateActions bool
 	MaxBatch      int64
+	// Functions are the digest functions the cache takes: SHA-256
+	// alone when there's none.
+	Functions []byte
+	// Zstd is a cache that takes and hands out zstd-compressed blobs.
+	Zstd bool
 }
 
 func semver(major int) []byte {
@@ -565,16 +590,25 @@ func semver(major int) []byte {
 	return e
 }
 
-// Marshal encodes c as ServerCapabilities: SHA-256, no compression,
-// API versions 2.0 to 2.3.
+// Marshal encodes c as ServerCapabilities: symlinks with relative
+// targets only, actions with SHA-256, API versions 2.0 to 2.3.
 func (c *Capabilities) Marshal() []byte {
 	// Repeated enums are packed: one byte each here.
+	funcs := c.Functions
+	if len(funcs) == 0 {
+		funcs = []byte{SHA256}
+	}
 	var cache enc
-	cache.bytes(1, []byte{SHA256})
+	cache.bytes(1, funcs)
 	var update enc
 	update.boolean(1, c.UpdateActions)
 	cache.msg(2, update)
 	cache.varint(4, uint64(c.MaxBatch))
+	cache.varint(5, 1) // SymlinkAbsolutePathStrategy.DISALLOWED
+	if c.Zstd {
+		cache.bytes(6, []byte{ZSTD})
+		cache.bytes(7, []byte{ZSTD})
+	}
 	var ex enc
 	ex.varint(1, SHA256)
 	ex.boolean(2, c.Exec)
@@ -589,6 +623,15 @@ func (c *Capabilities) Marshal() []byte {
 	return e
 }
 
+// enums returns the values of a repeated enum field, packed (data) or
+// one at a time (v), each of them small.
+func enums(v uint64, data []byte) []byte {
+	if data != nil {
+		return data
+	}
+	return []byte{byte(v)}
+}
+
 func UnmarshalCapabilities(b []byte) (*Capabilities, error) {
 	c := &Capabilities{}
 	err := fields(b, func(num int, v uint64, data []byte) error {
@@ -596,6 +639,8 @@ func UnmarshalCapabilities(b []byte) (*Capabilities, error) {
 		case 1:
 			return fields(data, func(num int, v uint64, data []byte) error {
 				switch num {
+				case 1:
+					c.Functions = append(c.Functions, enums(v, data)...)
 				case 2:
 					return fields(data, func(num int, v uint64, data []byte) error {
 						if num == 1 {
@@ -605,6 +650,10 @@ func UnmarshalCapabilities(b []byte) (*Capabilities, error) {
 					})
 				case 4:
 					c.MaxBatch = int64(v)
+				case 6:
+					for _, e := range enums(v, data) {
+						c.Zstd = c.Zstd || e == ZSTD
+					}
 				}
 				return nil
 			})
