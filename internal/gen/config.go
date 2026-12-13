@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	configHeader = "# This repo's root for everything, which made this file. The README has\n# the format.\n\n"
-	lockedHeader = "# This repo's root for everything, which made this file. The README has\n# the format; " + build.LockFile + " holds the toolchains' sums.\n\n"
+	configHeader = "# This repo's root for everything, which made this file. everything's\n# docs/workspace.md has the format.\n\n"
+	lockedHeader = "# This repo's root for everything, which made this file. everything's\n# docs/workspace.md has the format; " + build.LockFile + " holds the\n# toolchains' sums.\n\n"
 )
 
 // Config returns a new everything.hcl: required_version for the running

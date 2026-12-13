@@ -1,0 +1,40 @@
+# Commands
+
+```
+everything targets [-o label|kind|json] [-kind k,...] [patterns]
+everything deps    [-o label|kind|json] [-depth n] patterns
+everything rdeps   [-o label|kind|json] [-depth n] patterns
+everything path    from to
+everything graph   [-o dot|json] [patterns]
+everything gen     [-check] [dirs]
+everything fetch   patterns
+everything build   [-j n] [-k] [-sandbox=false] patterns
+everything test    [-j n] [-k] [-sandbox=false] patterns
+everything clean   [-cache]
+everything gc      [-size n] [-age d] [-n] [-v]
+everything init    [dir]
+everything lock    [-upgrade]
+```
+
+`deps` lists what the targets need, directly or not; `rdeps` what needs
+them, across the workspace; `-depth 1` stops at direct ones. `path`
+prints a shortest dependency chain. `graph` prints the targets and
+everything they depend on, as Graphviz (`| dot -Tsvg`) or JSON with
+each edge's kind (`dep`, `src` or `tool`). `targets -o json` prints
+targets with their files, refs, command and the line that defines them.
+`fetch` gets what the targets' actions need from the network, as
+`build` would first, and prints each toolchain's directory. `init`
+writes an `everything.hcl` as a new repo gets one. `lock` picks what
+every toolchain needs into `everything.hcl.lock` and prints their
+versions ([toolchains.md](toolchains.md)). `build`, `test` and `clean`
+are in [actions.md](actions.md), `gen` in [go.md](go.md), `gc` in
+[cache.md](cache.md). Patterns are in [workspace.md](workspace.md).
+
+Every command loads the whole workspace first, and stops on any error:
+an unknown kind, a missing file, a dangling label or a cycle, each
+printed with its line.
+
+`-w dir` picks the workspace (also `$EVERYTHING_WORKSPACE`), otherwise
+it's the nearest `everything.hcl` at or above the working directory, or
+without one the Git repository's root, which gets one.
+`-C dir` runs as if started there.
