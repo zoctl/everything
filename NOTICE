@@ -1,0 +1,33 @@
+everything
+Copyright 2026 Zoxobit LLC
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+This product includes:
+
+- github.com/hashicorp/hcl/v2, Copyright IBM Corp. 2014, 2026, under the
+  Mozilla Public License 2.0 (its LICENSE file). Its source is at
+  https://github.com/hashicorp/hcl, at the version go.mod names.
+
+- github.com/agext/levenshtein, under the Apache 2.0 license (its LICENSE
+  file), whose NOTICE reads:
+
+      Alrux Go EXTensions (AGExt) - package levenshtein
+      Copyright 2016 ALRUX Inc.
+
+      This product includes software developed at ALRUX Inc.
+      (http://www.alrux.com/).
+
+- github.com/zclconf/go-cty, Copyright (c) 2017-2026 Martin Atkins and
+  various other contributors, under the MIT license (its LICENSE file).
+
+- github.com/apparentlymart/go-textseg/v15 and
+  github.com/apparentlymart/go-textseg/v17, Copyright (c) 2017 Martin
+  Atkins, under the MIT license, with v15's Unicode data under the
+  Unicode, Inc. license (their LICENSE files).
+
+- github.com/mitchellh/go-wordwrap, Copyright (c) 2014 Mitchell
+  Hashimoto, under the MIT license (its LICENSE.md file).
+
+- github.com/google/go-cmp and golang.org/x/text, Copyright The Go
+  Authors, under the BSD 3-Clause license (their LICENSE files).

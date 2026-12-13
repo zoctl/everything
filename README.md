@@ -54,3 +54,14 @@ root, with the newest Go when there's Go code and its sums in
 
 `examples/` has a workspace of two repos (`monorepo` and `shared`) and a
 Go module with no `BUILD.hcl` (`go`).
+
+## Security
+
+Report a hole privately, as `SECURITY.md` says. A build file is code:
+build only repos you trust.
+
+## License
+
+Apache License 2.0 (`LICENSE`), Copyright 2026 Zoxobit LLC. `NOTICE` lists
+what's included from others. Contributions are welcome, under the same
+license (its section 5).
