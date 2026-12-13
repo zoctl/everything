@@ -19,8 +19,9 @@ shared/
 A Git repository without an `everything.hcl` gets one at its root the
 first time any command runs in it (`everything init [dir]` writes one
 anywhere): `required_version` for the running everything's minor
-version and, when there's Go code, `toolchain "go"` at the newest Go
-release, with its sums in `everything.hcl.lock`
+version, a `cache` block with the default limits, there to be changed
+([cache.md](cache.md)), and, when there's Go code, `toolchain "go"` at
+the newest Go release, with its sums in `everything.hcl.lock`
 ([toolchains.md](toolchains.md)).
 
 A directory with a `BUILD.hcl` ([build-files.md](build-files.md)) or Go
@@ -41,6 +42,11 @@ gen {
 }
 
 required_version = "~> 0.5"     # 0.5 or later, before 1.0
+
+cache {
+  size = "20G"                  # the cache's limits
+  age  = "14d"
+}
 
 repo "shared" {
   path = "../shared"            # relative to this file, or absolute
@@ -71,9 +77,10 @@ remote {
 }
 ```
 
-`repo`, `toolchain` and `remote` blocks only count in the workspace
-root; `remote` names the server builds share results with or run on
-([remote.md](remote.md)). Each
+`repo`, `toolchain`, `cache` and `remote` blocks only count in the
+workspace root; `cache` is where the cache is and its limits
+([cache.md](cache.md)), and `remote` names the server builds share
+results with or run on ([remote.md](remote.md)). Each
 repo's own `everything.hcl` holds its rules, ignores, `infer` and `gen`
 block ([go.md](go.md)), so a repo
 reads the same whether it's the workspace or a dependency of one. A
@@ -81,6 +88,27 @@ reads the same whether it's the workspace or a dependency of one. A
 `tools`, `toolchains`, `env`, `tags` and `platform` are defaults a
 target can override, and `env` and `platform` merge, the target's keys
 winning.
+
+## The environment
+
+What the environment can say, the `cache` and `remote` blocks say for
+everyone who builds the repo. The environment wins, so a machine or one
+run can differ, and a flag wins over both.
+
+| Environment | `everything.hcl` |
+| --- | --- |
+| `EVERYTHING_CACHE` | `cache { dir }` |
+| `EVERYTHING_CACHE_SIZE` | `cache { size }` |
+| `EVERYTHING_CACHE_AGE` | `cache { age }` |
+| `EVERYTHING_REMOTE_CACHE` | `remote { cache }` |
+| `EVERYTHING_REMOTE_EXEC` | `remote { exec }` |
+| `EVERYTHING_REMOTE_TOKEN_FILE` | `remote { token_file }` |
+| `EVERYTHING_REMOTE_CA` | `remote { ca }` |
+| `EVERYTHING_REMOTE_CERT`, `_KEY` | `remote { cert, key }` |
+
+Two have no place in the file: `EVERYTHING_REMOTE_TOKEN`, as a token
+doesn't belong in version control, and `EVERYTHING_WORKSPACE`, which
+picks the file (`-w`).
 
 ## Repos from git
 

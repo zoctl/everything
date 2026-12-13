@@ -67,6 +67,8 @@ Environment:
   EVERYTHING_REMOTE_CA     a file of certificates to trust for grpcs
   EVERYTHING_REMOTE_CERT   a certificate's file, for a server that wants
                            one (and _KEY, its key's)
+  The workspace's everything.hcl says the same in its cache and remote
+  blocks, all but the token itself, and the environment wins.
 
 Flags:
   -w dir   the workspace (default $EVERYTHING_WORKSPACE, else the nearest
@@ -86,6 +88,12 @@ type app struct {
 	cwd            string
 	workspace      string
 	warned         bool // the inference warnings are printed
+	// cache is the cache block of the workspace's everything.hcl, nil
+	// without one. cacheFile and cacheDiags are what's wrong with it,
+	// for the commands that don't load the workspace to print.
+	cache      *build.Cache
+	cacheFile  *build.Workspace
+	cacheDiags hcl.Diagnostics
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -117,11 +125,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *workspace != "" {
 		a.workspace = abs(cwd, *workspace)
 	}
-	if dir, err := cacheDir(); err == nil {
-		build.Git = &fetch.Git{Dir: dir, Log: func(format string, args ...any) {
-			fmt.Fprintf(stderr, format+"\n", args...)
-		}}
+	root := a.workspace
+	if root == "" {
+		root, _ = build.Find(cwd)
 	}
+	a.useCache(root)
 	cmd, rest := fs.Arg(0), fs.Args()[1:]
 	switch cmd {
 	case "targets":
@@ -211,6 +219,34 @@ func flagExit(err error) int {
 	return 2
 }
 
+// useCache takes the cache's directory and limits from the cache block
+// of root's everything.hcl, when root has one, and points build.Git at
+// the directory: loading fetches git repos into it, so this comes
+// first.
+func (a *app) useCache(root string) {
+	a.cache, a.cacheFile, a.cacheDiags = nil, nil, nil
+	if root != "" && fileExists(filepath.Join(root, build.ConfigFile)) {
+		w, diags := build.LoadCache(root)
+		a.cache, a.cacheFile, a.cacheDiags = w.Cache, w, diags
+	}
+	build.Git = nil
+	if dir, err := cacheDir(a.cache); err == nil {
+		build.Git = &fetch.Git{Dir: dir, Log: func(format string, args ...any) {
+			fmt.Fprintf(a.stderr, format+"\n", args...)
+		}}
+	}
+}
+
+// cacheOK prints what's wrong with the workspace's cache block, false
+// when something is. Commands that load the workspace get it from that.
+func (a *app) cacheOK() bool {
+	if !a.cacheDiags.HasErrors() {
+		return true
+	}
+	a.printDiags(a.cacheFile, a.cacheDiags)
+	return false
+}
+
 // root returns the workspace's directory, printing why when there's none.
 // With create, a workspace without an everything.hcl gets one: the -w
 // directory, else the nearest Git repository's root.
@@ -243,7 +279,7 @@ func (a *app) load() (*build.Workspace, *graph.Graph, bool) {
 	if !ok {
 		return nil, nil, false
 	}
-	w, diags := build.LoadWith(root, inferrer())
+	w, diags := build.LoadWith(root, a.inferrer())
 	if !a.warned {
 		for _, warn := range w.Warnings {
 			fmt.Fprintln(a.stderr, "everything: warning:", a.rel(w.Root, warn))
@@ -488,7 +524,7 @@ workspace and checks it.`)
 		}
 		opts.Dirs = append(opts.Dirs, dir)
 	}
-	if dir, err := cacheDir(); err == nil {
+	if dir, err := cacheDir(a.cache); err == nil {
 		opts.Cache = dir
 	}
 	w, res, diags := gen.Run(root, opts)

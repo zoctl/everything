@@ -259,7 +259,9 @@ cache and trimmed the same way ([cache.md](cache.md)): hourly, to
 `-size` (10G by default) and `-age` (30d). A worker's `-dir`, by default
 `everything-worker`, holds its copy of the inputs, its unpacked
 toolchains and its module cache, with the same two limits. Neither is
-the build cache, so one machine can be all three.
+the build cache, so one machine can be all three, and neither reads a
+workspace's `cache` block: their limits are the flags, else
+`$EVERYTHING_CACHE_SIZE` and `$EVERYTHING_CACHE_AGE`.
 
 A result whose outs the server has trimmed isn't returned, and the
 action runs again.

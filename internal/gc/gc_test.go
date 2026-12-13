@@ -179,4 +179,11 @@ func TestSize(t *testing.T) {
 	if s := FormatAge(30 * 24 * time.Hour); s != "30d" {
 		t.Errorf("FormatAge = %q", s)
 	}
+	// The defaults as text are the defaults.
+	if n, err := ParseSize(DefaultSize); n != DefaultMax || err != nil {
+		t.Errorf("ParseSize(DefaultSize) = %d, %v", n, err)
+	}
+	if d, err := ParseAge(DefaultAge); d != DefaultMaxAge || err != nil {
+		t.Errorf("ParseAge(DefaultAge) = %v, %v", d, err)
+	}
 }

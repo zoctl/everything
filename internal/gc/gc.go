@@ -31,6 +31,10 @@ const (
 	DefaultMax = 10 << 30
 	// DefaultMaxAge is how long an entry stays unused unless told.
 	DefaultMaxAge = 30 * 24 * time.Hour
+	// DefaultSize and DefaultAge are the two as ParseSize and ParseAge
+	// read them, for writing down.
+	DefaultSize = "10G"
+	DefaultAge  = "30d"
 	// Keep is how long after its last use an entry can't be removed.
 	Keep = time.Hour
 	// Every is how often Due says it's time to run.

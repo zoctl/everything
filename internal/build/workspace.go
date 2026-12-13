@@ -9,11 +9,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 
+	"github.com/zoctl/everything/internal/gc"
 	"github.com/zoctl/everything/internal/label"
 )
 
@@ -83,6 +85,8 @@ type Workspace struct {
 	Toolchains map[string]*Toolchain
 	// Remote is the workspace's remote block, nil without one.
 	Remote *Remote
+	// Cache is the workspace's cache block, nil without one.
+	Cache *Cache
 	// Warnings are what's odd about the code targets were inferred
 	// from, like a directory with two Go packages, which loading leaves
 	// out.
@@ -136,6 +140,20 @@ type Remote struct {
 	Cert  string
 	Key   string
 	Range hcl.Range
+}
+
+// A Cache is the workspace's cache block: where the cache is and its
+// limits, unless the environment says otherwise.
+type Cache struct {
+	// Dir is the cache's directory, absolute, "" for the default.
+	Dir string
+	// Size is the size limit in bytes, under 0 for none, when HasSize.
+	Size    int64
+	HasSize bool
+	// Age is how long an entry stays unused, 0 for ever, when HasAge.
+	Age    time.Duration
+	HasAge bool
+	Range  hcl.Range
 }
 
 // Lang reports whether targets are worked out for a language in r.
@@ -447,6 +465,12 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			}
 		case "gen":
 			diags = append(diags, readGenBlock(b, ctx, r)...)
+		case "cache":
+			// A repo's own is for its use as a workspace.
+			if !root {
+				continue
+			}
+			diags = append(diags, w.addCache(b, ctx, r.Dir)...)
 		case "remote":
 			// A repo's own is for its use as a workspace.
 			if !root {
@@ -471,7 +495,7 @@ func (w *Workspace) readConfig(r *Repo, root bool) ([]repoDecl, hcl.Diagnostics)
 			}
 			r.Rules[rule.Kind] = rule
 		default:
-			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo, rule, toolchain, gen and remote blocks, not %s.", ConfigFile, b.Type))
+			diags = append(diags, errorAt(b.TypeRange, "Unsupported block type", "%s takes repo, rule, toolchain, gen, cache and remote blocks, not %s.", ConfigFile, b.Type))
 		}
 	}
 	return decls, diags
@@ -505,6 +529,98 @@ func readGenBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, r *Repo) hcl.Diagnos
 	return diags
 }
 
+// configPath is a path an everything.hcl in dir names: absolute, under
+// the home directory with ~/, or relative to dir. "" stays "".
+func configPath(dir, s string) string {
+	switch {
+	case s == "" || filepath.IsAbs(s):
+		return s
+	case strings.HasPrefix(s, "~/"):
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, s[2:])
+		}
+	}
+	return filepath.Join(dir, filepath.FromSlash(s))
+}
+
+// LoadCache reads only the cache block of root's everything.hcl. Where
+// the cache is has to be known before loading, which fetches git repos
+// into it, and by the commands that load nothing. The rest of the file
+// is left for loading to check.
+func LoadCache(root string) (*Workspace, hcl.Diagnostics) {
+	w := &Workspace{parser: hclparse.NewParser(), Root: root}
+	abs, err := realDir(root)
+	if err != nil {
+		return w, hcl.Diagnostics{errorf("No workspace", "%v", err)}
+	}
+	w.Root = abs
+	file := filepath.Join(abs, ConfigFile)
+	src, err := os.ReadFile(file)
+	if err != nil {
+		return w, hcl.Diagnostics{errorf("Can't read "+ConfigFile, "%v", err)}
+	}
+	f, diags := w.parser.ParseHCL(src, w.display(file))
+	if diags.HasErrors() {
+		return w, diags
+	}
+	ctx := &hcl.EvalContext{Functions: funcs()}
+	for _, b := range f.Body.(*hclsyntax.Body).Blocks {
+		if b.Type == "cache" {
+			diags = append(diags, w.addCache(b, ctx, abs)...)
+		}
+	}
+	return w, diags
+}
+
+// addCache reads a cache block into w, which takes one.
+func (w *Workspace) addCache(b *hclsyntax.Block, ctx *hcl.EvalContext, dir string) hcl.Diagnostics {
+	if w.Cache != nil {
+		return hcl.Diagnostics{errorAt(b.DefRange(), "Duplicate cache block", "The cache block is already at %s.", where(w.Cache.Range))}
+	}
+	c, diags := readCacheBlock(b, ctx, dir)
+	w.Cache = c
+	return diags
+}
+
+// readCacheBlock reads cache { size = "10G" }: where the cache is and
+// its limits, unless the environment names others.
+func readCacheBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, dir string) (*Cache, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+	c := &Cache{Range: b.DefRange()}
+	if len(b.Labels) != 0 {
+		return c, append(diags, errorAt(b.DefRange(), "Invalid cache block", "A cache block has no label: cache { size = \"10G\" }."))
+	}
+	for _, nb := range b.Body.Blocks {
+		diags = append(diags, unsupportedBlock(nb, "A cache block"))
+	}
+	for _, a := range sortedAttrs(b.Body) {
+		if a.Name != "dir" && a.Name != "size" && a.Name != "age" {
+			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A cache block takes dir, size and age, not %s.", a.Name))
+			continue
+		}
+		s, ds := evalString(a, ctx)
+		diags = append(diags, ds...)
+		if ds.HasErrors() {
+			continue
+		}
+		var err error
+		switch a.Name {
+		case "dir":
+			c.Dir = configPath(dir, s)
+		case "size":
+			c.Size, err = gc.ParseSize(s)
+			c.HasSize = err == nil
+		case "age":
+			c.Age, err = gc.ParseAge(s)
+			c.HasAge = err == nil
+		}
+		if err != nil {
+			diags = append(diags, errorAt(a.Expr.Range(), "Invalid cache block", "%s: %v.", a.Name, err))
+		}
+	}
+	return c, diags
+}
+
 // readRemoteBlock reads remote { cache = "grpcs://..." }: the server
 // builds use, unless a flag or the environment names another.
 func readRemoteBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, dir string) (*Remote, hcl.Diagnostics) {
@@ -516,17 +632,7 @@ func readRemoteBlock(b *hclsyntax.Block, ctx *hcl.EvalContext, dir string) (*Rem
 		diags = append(diags, unsupportedBlock(nb, "A remote block"))
 	}
 	rem := &Remote{Range: b.DefRange()}
-	file := func(s string) string {
-		switch {
-		case s == "" || filepath.IsAbs(s):
-			return s
-		case strings.HasPrefix(s, "~/"):
-			if home, err := os.UserHomeDir(); err == nil {
-				return filepath.Join(home, s[2:])
-			}
-		}
-		return filepath.Join(dir, filepath.FromSlash(s))
-	}
+	file := func(s string) string { return configPath(dir, s) }
 	for _, a := range sortedAttrs(b.Body) {
 		var ds hcl.Diagnostics
 		switch a.Name {

@@ -6,14 +6,18 @@ import (
 	"os"
 	"time"
 
+	"github.com/zoctl/everything/internal/build"
 	"github.com/zoctl/everything/internal/gc"
 )
 
 // cacheMax returns the cache's size limit: $EVERYTHING_CACHE_SIZE, else
-// gc.DefaultMax.
-func cacheMax() (int64, error) {
+// the size of the workspace's cache block c, else gc.DefaultMax.
+func cacheMax(c *build.Cache) (int64, error) {
 	s := os.Getenv("EVERYTHING_CACHE_SIZE")
 	if s == "" {
+		if c != nil && c.HasSize {
+			return c.Size, nil
+		}
 		return gc.DefaultMax, nil
 	}
 	n, err := gc.ParseSize(s)
@@ -24,10 +28,14 @@ func cacheMax() (int64, error) {
 }
 
 // cacheMaxAge returns how long a cache entry stays unused:
-// $EVERYTHING_CACHE_AGE, else gc.DefaultMaxAge.
-func cacheMaxAge() (time.Duration, error) {
+// $EVERYTHING_CACHE_AGE, else the age of the workspace's cache block c,
+// else gc.DefaultMaxAge.
+func cacheMaxAge(c *build.Cache) (time.Duration, error) {
 	s := os.Getenv("EVERYTHING_CACHE_AGE")
 	if s == "" {
+		if c != nil && c.HasAge {
+			return c.Age, nil
+		}
 		return gc.DefaultMaxAge, nil
 	}
 	d, err := gc.ParseAge(s)
@@ -45,12 +53,12 @@ func (a *app) autoGC(dir string) {
 	if !gc.Due(dir, now) {
 		return
 	}
-	max, err := cacheMax()
+	max, err := cacheMax(a.cache)
 	if err != nil {
 		fmt.Fprintln(a.stderr, "everything: warning:", err)
 		return
 	}
-	age, err := cacheMaxAge()
+	age, err := cacheMaxAge(a.cache)
 	if err != nil {
 		fmt.Fprintln(a.stderr, "everything: warning:", err)
 		return
@@ -76,8 +84,9 @@ results, toolchains, their caches, the Go module cache. What was used in
 the last hour stays, as builds running now may need it, and so do
 leftovers of dead builds younger than a day. build, test, fetch and lock
 do the same at most once an hour. The limit is -size, else
-$EVERYTHING_CACHE_SIZE, else 10G; the age -age, else
-$EVERYTHING_CACHE_AGE, else 30d. off is no limit.`)
+$EVERYTHING_CACHE_SIZE, else the size in the cache block of the
+workspace's everything.hcl, else 10G; the age -age, else
+$EVERYTHING_CACHE_AGE, else the block's age, else 30d. off is no limit.`)
 	size := fs.String("size", "", "the size limit, like 10G, 500M or 0 (all but the last hour's)")
 	maxAge := fs.String("age", "", "how long an entry stays unused, like 30d or 12h")
 	dry := fs.Bool("n", false, "remove nothing; print what would go")
@@ -90,21 +99,24 @@ $EVERYTHING_CACHE_AGE, else 30d. off is no limit.`)
 		fs.Usage()
 		return 2
 	}
-	max, err := cacheMax()
+	if !a.cacheOK() {
+		return 1
+	}
+	max, err := cacheMax(a.cache)
 	if *size != "" {
 		max, err = gc.ParseSize(*size)
 	}
 	if err != nil {
 		return a.fail(err)
 	}
-	age, err := cacheMaxAge()
+	age, err := cacheMaxAge(a.cache)
 	if *maxAge != "" {
 		age, err = gc.ParseAge(*maxAge)
 	}
 	if err != nil {
 		return a.fail(err)
 	}
-	dir, err := cacheDir()
+	dir, err := cacheDir(a.cache)
 	if err != nil {
 		return a.fail(err)
 	}

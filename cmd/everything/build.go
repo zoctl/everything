@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zoctl/everything/internal/build"
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/fetch"
 	"github.com/zoctl/everything/internal/gc"
@@ -20,12 +21,15 @@ import (
 // stateDir is the workspace's own directory for what builds leave.
 const stateDir = ".everything"
 
-// cacheDir is $EVERYTHING_CACHE, else everything in the user cache
-// directory: one cache for every workspace, so repos shared between
-// them build once.
-func cacheDir() (string, error) {
+// cacheDir is $EVERYTHING_CACHE, else the dir of the workspace's cache
+// block c, else everything in the user cache directory: one cache for
+// every workspace, so repos shared between them build once.
+func cacheDir(c *build.Cache) (string, error) {
 	if d := os.Getenv("EVERYTHING_CACHE"); d != "" {
 		return filepath.Abs(d)
+	}
+	if c != nil && c.Dir != "" {
+		return c.Dir, nil
 	}
 	d, err := os.UserCacheDir()
 	if err != nil {
@@ -85,7 +89,7 @@ local. everything serve is such a server.`
 	if err != nil {
 		return a.fail(err)
 	}
-	dir, err := cacheDir()
+	dir, err := cacheDir(a.cache)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -186,7 +190,7 @@ offline. A system toolchain is probed, and what that printed is shown.`)
 	if err != nil {
 		return a.fail(err)
 	}
-	dir, err := cacheDir()
+	dir, err := cacheDir(a.cache)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -334,7 +338,10 @@ func (a *app) clean(args []string) int {
 	}
 	dirs := []string{filepath.Join(root, stateDir)}
 	if *all {
-		d, err := cacheDir()
+		if !a.cacheOK() {
+			return 1
+		}
+		d, err := cacheDir(a.cache)
 		if err != nil {
 			return a.fail(err)
 		}

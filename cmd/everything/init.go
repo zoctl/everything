@@ -15,10 +15,11 @@ import (
 
 func (a *app) init(args []string) int {
 	fs := a.flags("init", "[dir]", `Writes an everything.hcl in dir (the working directory without one):
-required_version for this everything's minor version, and a go
-toolchain at the newest Go release when the repo has Go code, its sums
-in everything.hcl.lock. Every other command does the same at the root of
-a Git repository without one.`)
+required_version for this everything's minor version, a cache block
+with the default limits, there to be changed, and a go toolchain at the
+newest Go release when the repo has Go code, its sums in
+everything.hcl.lock. Every other command does the same at the root of a
+Git repository without one.`)
 	rest, err := parse(fs, args)
 	if err != nil {
 		return flagExit(err)
@@ -40,17 +41,19 @@ a Git repository without one.`)
 	return 0
 }
 
-// initConfig writes dir's everything.hcl with what its targets need: a
-// go toolchain at the newest Go release when they use one, and the lock
-// with its sums. Without the network the block has no version, and
-// fetching picks one.
+// initConfig writes dir's everything.hcl with the cache's default
+// limits and what its targets need: a go toolchain at the newest Go
+// release when they use one, and the lock with its sums. Without the
+// network the toolchain block has no version, and fetching picks one.
 func (a *app) initConfig(dir string) error {
 	file := filepath.Join(dir, build.ConfigFile)
 	if err := writeNew(file, gen.Config(nil)); err != nil {
 		return err
 	}
+	// The cache is this file's now, not that of a workspace around it.
+	a.useCache(dir)
 	// Load what's there to see the toolchains its targets name.
-	w, _ := build.LoadWith(dir, inferrer())
+	w, _ := build.LoadWith(dir, a.inferrer())
 	needs := false
 	for _, t := range w.Targets {
 		for _, n := range t.Toolchains {
@@ -61,7 +64,7 @@ func (a *app) initConfig(dir string) error {
 		fmt.Fprintf(a.stderr, "everything: wrote %s\n", file)
 		return nil
 	}
-	cache, err := cacheDir()
+	cache, err := cacheDir(a.cache)
 	if err != nil {
 		return err
 	}
@@ -116,7 +119,7 @@ and each git repo's commit.`)
 		a.printDiags(w, diags)
 		return 1
 	}
-	cache, err := cacheDir()
+	cache, err := cacheDir(a.cache)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -151,8 +154,8 @@ and each git repo's commit.`)
 
 // inferrer is the loader's Inferrer, with the scan cache when there's a
 // cache directory.
-func inferrer() build.Inferrer {
-	if dir, err := cacheDir(); err == nil {
+func (a *app) inferrer() build.Inferrer {
+	if dir, err := cacheDir(a.cache); err == nil {
 		return gen.CachedInfer(dir)
 	}
 	return gen.Infer

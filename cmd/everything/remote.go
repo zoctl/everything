@@ -186,16 +186,17 @@ func serverDir(name string) (string, error) {
 	return filepath.Join(d, name), nil
 }
 
-// limits are -size and -age, else the cache's own.
+// limits are -size and -age, else the environment's for the cache, else
+// its defaults: a server's directory is no workspace's.
 func limits(size, age string) (int64, time.Duration, error) {
-	max, err := cacheMax()
+	max, err := cacheMax(nil)
 	if size != "" {
 		max, err = gc.ParseSize(size)
 	}
 	if err != nil {
 		return 0, 0, err
 	}
-	maxAge, err := cacheMaxAge()
+	maxAge, err := cacheMaxAge(nil)
 	if age != "" {
 		maxAge, err = gc.ParseAge(age)
 	}

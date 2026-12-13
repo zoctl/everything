@@ -68,9 +68,9 @@ An action's key is its REAPI action digest: the input files' contents,
 the command, its directory, `env`, its toolchains' `env`, `PATH`, and
 its platform: the OS, the architecture, the target's own `platform`
 properties and each toolchain's archive sha256. A result with that key in
-the cache is used instead of running it; the cache is
-`$EVERYTHING_CACHE`, else `everything` in the user cache directory,
-shared by every workspace ([cache.md](cache.md)). A failed action isn't
+the cache is used instead of running it; the cache is `everything` in
+the user cache directory unless told otherwise, shared by every
+workspace ([cache.md](cache.md)). A failed action isn't
 cached. The roots' `outs` are copied to `.everything/out/` in the
 workspace, laid out like the sandbox, and printed; `.everything` ignores
 itself in Git. An `out_dirs` directory is replaced whole.

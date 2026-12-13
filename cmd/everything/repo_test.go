@@ -213,3 +213,45 @@ func TestRepoAdd(t *testing.T) {
 		t.Errorf("everything.hcl changed after failed adds:\n%s", after)
 	}
 }
+
+// TestRepoCacheBlock fetches a git repo into the cache the workspace's
+// cache block names, which loading has to know before it fetches.
+func TestRepoCacheBlock(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("EVERYTHING_CACHE", "")
+	lib := filepath.Join(dir, "lib")
+	writeFiles(t, dir, map[string]string{
+		"ws/everything.hcl": "cache {\n  dir = \".cache\"\n}\n\nrepo \"lib\" {\n  git = \"file://" + lib + "\"\n}\n",
+		"ws/BUILD.hcl": `group "data" {
+  srcs = ["@lib//:data"]
+}
+`,
+		"lib/BUILD.hcl": `group "data" {
+  srcs = ["data.txt"]
+}
+`,
+		"lib/everything.hcl": "",
+		"lib/data.txt":       "one\n",
+	})
+	git(t, lib, "init", "-q", "-b", "main")
+	git(t, lib, "add", ".")
+	git(t, lib, "commit", "-q", "-m", "one")
+	commit := git(t, lib, "rev-parse", "HEAD")
+	cache := filepath.Join(dir, "ws", ".cache")
+	t.Cleanup(func() { fetch.RemoveAll(cache) }) // read-only checkouts
+	if out, errb, code := everything(t, "-C", filepath.Join(dir, "ws"), "targets", "-o", "json", "//:data"); code != 0 || !strings.Contains(out, "@lib//:data") {
+		t.Fatalf("targets = %d, %q, %q", code, out, errb)
+	}
+	if b, err := os.ReadFile(filepath.Join(cache, "repos", commit, "tree", "data.txt")); err != nil || string(b) != "one\n" {
+		t.Errorf("the checkout isn't in the block's dir: %q, %v", b, err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Errorf("the load used the user cache directory too: %v", err)
+	}
+}

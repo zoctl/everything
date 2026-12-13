@@ -50,3 +50,7 @@ printed with its line.
 it's the nearest `everything.hcl` at or above the working directory, or
 without one the Git repository's root, which gets one.
 `-C dir` runs as if started there.
+
+The cache and the remote server come from flags, else the environment,
+else the workspace's `everything.hcl`: [workspace.md](workspace.md) has
+which variable is which argument.

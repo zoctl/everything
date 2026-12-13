@@ -43,7 +43,7 @@ root, with the newest Go when there's Go code and its sums in
 
 | Doc | What's in it |
 | --- | --- |
-| [docs/workspace.md](docs/workspace.md) | repos and packages, `everything.hcl`, `required_version`, labels and patterns |
+| [docs/workspace.md](docs/workspace.md) | repos and packages, `everything.hcl`, `required_version`, the environment, labels and patterns |
 | [docs/build-files.md](docs/build-files.md) | `BUILD.hcl`: kinds, attributes, `srcs` labels, functions |
 | [docs/go.md](docs/go.md) | Go and proto targets worked out from the code, the `gen` block, and `gen` to write them down |
 | [docs/toolchains.md](docs/toolchains.md) | `toolchain` blocks, Go from go.dev, cgo with a C toolchain, `everything.hcl.lock` |

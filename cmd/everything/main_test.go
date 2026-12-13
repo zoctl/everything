@@ -376,6 +376,91 @@ test "late" {
 	}
 }
 
+// TestCacheBlock has the cache where everything.hcl's cache block says
+// and at its limits, and the environment over both.
+func TestCacheBlock(t *testing.T) {
+	dir := t.TempDir()
+	// Without the block the cache would be the user's: keep that here.
+	home := filepath.Join(dir, "home")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("EVERYTHING_CACHE", "")
+	ws := filepath.Join(dir, "ws")
+	write := func(name, body string) {
+		t.Helper()
+		p := filepath.Join(ws, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("everything.hcl", `cache {
+  dir  = "../kept"
+  size = "2G"
+  age  = "7d"
+}
+`)
+	write("BUILD.hcl", `genrule "hi" {
+  outs = ["hi.txt"]
+  cmd  = "echo hi > $OUT"
+}
+`)
+	write("sub/x.txt", "")
+	kept := filepath.Join(dir, "kept")
+	if out, errs, code := everything(t, "-C", ws, "build", ":hi"); code != 0 {
+		t.Fatalf("build = %d %q, stderr %q", code, out, errs)
+	}
+	if _, err := os.Stat(filepath.Join(kept, "gc")); err != nil {
+		t.Errorf("the build's cache isn't the block's dir: %v", err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Errorf("the build used the user cache directory too: %v", err)
+	}
+	// gc takes the block's from anywhere in the workspace.
+	sub := filepath.Join(ws, "sub")
+	out, errs, code := everything(t, "-C", sub, "gc", "-n")
+	if code != 0 || !strings.Contains(out, "kept: ") || !strings.Contains(out, "limit 2.0 GiB, unused 7d;") {
+		t.Errorf("gc -n = %d %q, stderr %q", code, out, errs)
+	}
+	// The environment wins over the block, and a flag over that.
+	t.Setenv("EVERYTHING_CACHE_SIZE", "1G")
+	t.Setenv("EVERYTHING_CACHE_AGE", "off")
+	if out, errs, code := everything(t, "-C", sub, "gc", "-n"); code != 0 || !strings.Contains(out, "limit 1.0 GiB, unused no limit;") {
+		t.Errorf("gc -n with the environment's limits = %d %q, stderr %q", code, out, errs)
+	}
+	if out, errs, code := everything(t, "-C", sub, "gc", "-n", "-size", "3G", "-age", "2d"); code != 0 || !strings.Contains(out, "limit 3.0 GiB, unused 2d;") {
+		t.Errorf("gc -n -size 3G -age 2d = %d %q, stderr %q", code, out, errs)
+	}
+	t.Setenv("EVERYTHING_CACHE_SIZE", "")
+	t.Setenv("EVERYTHING_CACHE_AGE", "")
+	other := filepath.Join(dir, "other")
+	t.Setenv("EVERYTHING_CACHE", other)
+	if out, errs, code := everything(t, "-C", sub, "gc", "-n"); code != 0 || out != other+": no cache\n" {
+		t.Errorf("gc -n with EVERYTHING_CACHE = %d %q, stderr %q", code, out, errs)
+	}
+	t.Setenv("EVERYTHING_CACHE", "")
+
+	// A block that's wrong stops the commands that would go by it, with
+	// its line, once.
+	write("everything.hcl", "cache {\n  dir  = \"../kept\"\n  size = \"lots\"\n}\n")
+	for _, args := range [][]string{{"gc", "-n"}, {"clean", "-cache"}, {"build", ":hi"}} {
+		_, errs, code := everything(t, append([]string{"-C", ws}, args...)...)
+		if code != 1 || strings.Count(errs, "on everything.hcl line 3") != 1 || !strings.Contains(errs, `size: "lots" isn't a size`) {
+			t.Errorf("%v with a bad cache block = %d, stderr %q", args, code, errs)
+		}
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Errorf("clean -cache with a bad cache block: %v", err)
+	}
+	write("everything.hcl", "cache {\n  dir = \"../kept\"\n}\n")
+	if _, errs, code := everything(t, "-C", ws, "clean", "-cache"); code != 0 {
+		t.Errorf("clean -cache = %d, stderr %q", code, errs)
+	}
+	if _, err := os.Stat(kept); !os.IsNotExist(err) {
+		t.Errorf("clean -cache left %s", kept)
+	}
+}
+
 func TestInit(t *testing.T) {
 	dir := t.TempDir()
 	var files []string
@@ -412,7 +497,7 @@ func TestInit(t *testing.T) {
 		t.Fatalf("targets in a new repo = %d %q, stderr %q", code, out, errs)
 	}
 	cfg, _ := os.ReadFile(filepath.Join(repo, "everything.hcl"))
-	if !strings.Contains(string(cfg), "toolchain \"go\" {\n  version = \"1.26.10\"\n}\n") {
+	if !strings.Contains(string(cfg), "cache {\n  size = \"10G\"\n  age  = \"30d\"\n}\n\ntoolchain \"go\" {\n  version = \"1.26.10\"\n}\n") {
 		t.Errorf("everything.hcl:\n%s", cfg)
 	}
 	lock, _ := os.ReadFile(filepath.Join(repo, "everything.hcl.lock"))
@@ -430,7 +515,8 @@ func TestInit(t *testing.T) {
 	if _, errs, code := everything(t, "init", plain); code != 0 || !strings.Contains(errs, "wrote") {
 		t.Errorf("init plain = %d, stderr %q", code, errs)
 	}
-	if cfg, _ := os.ReadFile(filepath.Join(plain, "everything.hcl")); strings.Contains(string(cfg), "toolchain \"") || strings.Contains(string(cfg), "lock") {
+	if cfg, _ := os.ReadFile(filepath.Join(plain, "everything.hcl")); strings.Contains(string(cfg), "toolchain \"") || strings.Contains(string(cfg), "lock") ||
+		!strings.Contains(string(cfg), "# and EVERYTHING_CACHE.\ncache {\n  size = \"10G\"\n  age  = \"30d\"\n}\n") {
 		t.Errorf("plain everything.hcl:\n%s", cfg)
 	}
 }

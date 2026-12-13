@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/hcl/v2"
 
@@ -261,7 +262,13 @@ func TestErrors(t *testing.T) {
 		{"reserved name", map[string]string{"BUILD.hcl": `group "all" {}`}, []string{"kept for patterns"}},
 		{"missing repo", map[string]string{"everything.hcl": `repo "x" { path = "nope" }`}, []string{"Missing repo", `repo "x"`}},
 		{"rule shadows builtin", map[string]string{"everything.hcl": `rule "genrule" {}`}, []string{"is a built-in kind"}},
-		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule, toolchain, gen and remote blocks"}},
+		{"unknown config block", map[string]string{"everything.hcl": `workspace {}`}, []string{"takes repo, rule, toolchain, gen, cache and remote blocks"}},
+		{"cache with a label", map[string]string{"everything.hcl": `cache "x" {}`}, []string{"A cache block has no label"}},
+		{"cache with an unknown argument", map[string]string{"everything.hcl": `cache { max = "1G" }`}, []string{"A cache block takes dir, size and age, not max"}},
+		{"cache with a bad size", map[string]string{"everything.hcl": `cache { size = "lots" }`}, []string{"on everything.hcl line 1", `size: "lots" isn't a size like 10G, 500M or off.`}},
+		{"cache with a bad age", map[string]string{"everything.hcl": `cache { age = "soon" }`}, []string{`age: "soon" isn't an age like 30d, 12h or off.`}},
+		{"cache with a list", map[string]string{"everything.hcl": `cache { dir = ["a"] }`}, []string{"dir has to be a string"}},
+		{"two cache blocks", map[string]string{"everything.hcl": "cache {}\ncache {}\n"}, []string{"Duplicate cache block", "already at everything.hcl:1"}},
 		{"remote with a label", map[string]string{"everything.hcl": `remote "x" {}`}, []string{"A remote block has no label"}},
 		{"remote with an http url", map[string]string{"everything.hcl": `remote { cache = "https://example.com" }`}, []string{"isn't grpc://host:port or grpcs://host:port"}},
 		{"remote with two servers", map[string]string{"everything.hcl": `remote {
@@ -308,6 +315,86 @@ func TestErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCacheBlock(t *testing.T) {
+	t.Setenv("HOME", "/home/me")
+	dir := writeTree(t, map[string]string{
+		"everything.hcl": `cache {
+  dir  = "~/cache"
+  size = "1.5G"
+  age  = "12h"
+}
+repo "lib" {
+  path = "lib"
+}
+`,
+		// A repo's own cache block is for its use as a workspace.
+		"lib/everything.hcl": `cache { size = "1" }`,
+	})
+	w := load(t, dir)
+	want := Cache{Dir: filepath.Join("/home/me", "cache"), Size: 3 << 29, HasSize: true, Age: 12 * time.Hour, HasAge: true}
+	if c := w.Cache; c == nil || c.Dir != want.Dir || c.Size != want.Size || c.HasSize != want.HasSize || c.Age != want.Age || c.HasAge != want.HasAge {
+		t.Errorf("cache = %+v, want %+v", c, want)
+	}
+	if w := load(t, writeTree(t, map[string]string{"everything.hcl": ""})); w.Cache != nil {
+		t.Errorf("a workspace without a cache block has %+v", w.Cache)
+	}
+	// A dir is relative to the repo, and off is no limit.
+	w = load(t, writeTree(t, map[string]string{"everything.hcl": `cache {
+  dir  = "var/cache"
+  size = "off"
+  age  = "off"
+}`}))
+	if c := w.Cache; c.Dir != filepath.Join(w.Root, "var", "cache") || !c.HasSize || c.Size >= 0 || !c.HasAge || c.Age != 0 {
+		t.Errorf("cache = %+v", c)
+	}
+	// One with only a dir leaves the limits to their defaults.
+	w = load(t, writeTree(t, map[string]string{"everything.hcl": `cache { dir = "/var/cache/everything" }`}))
+	if c := w.Cache; c.Dir != "/var/cache/everything" || c.HasSize || c.HasAge {
+		t.Errorf("cache = %+v", c)
+	}
+}
+
+func TestLoadCache(t *testing.T) {
+	// Only the cache block is read: the rest is for loading to refuse.
+	dir := writeTree(t, map[string]string{"everything.hcl": `workspace {}
+
+cache {
+  dir = "c"
+  age = "7d"
+}
+
+repo "gone" {
+  path = "nope"
+}
+`})
+	w, diags := LoadCache(dir)
+	if diags.HasErrors() {
+		t.Fatalf("LoadCache: %s", diagText(w, diags))
+	}
+	if c := w.Cache; c == nil || c.Dir != filepath.Join(w.Root, "c") || c.HasSize || c.Age != 7*24*time.Hour {
+		t.Errorf("cache = %+v", c)
+	}
+	if got := loadErr(t, dir); !strings.Contains(got, "Unsupported block type") {
+		t.Errorf("Load doesn't refuse the rest:\n%s", got)
+	}
+	if w, diags := LoadCache(writeTree(t, map[string]string{"everything.hcl": `ignore = ["x"]`})); diags.HasErrors() || w.Cache != nil {
+		t.Errorf("LoadCache without a block = %+v, %v", w.Cache, diags)
+	}
+	for _, tc := range []struct{ name, file, want string }{
+		{"a bad size", "cache {\n  size = \"lots\"\n}\n", "on everything.hcl line 2"},
+		{"two blocks", "cache {}\ncache {}\n", "Duplicate cache block"},
+		{"a file that doesn't parse", "cache {", "Unclosed configuration block"},
+	} {
+		w, diags := LoadCache(writeTree(t, map[string]string{"everything.hcl": tc.file}))
+		if !diags.HasErrors() || !strings.Contains(diagText(w, diags), tc.want) {
+			t.Errorf("LoadCache with %s = %s, want %q", tc.name, diagText(w, diags), tc.want)
+		}
+	}
+	if _, diags := LoadCache(t.TempDir()); !diags.HasErrors() {
+		t.Error("LoadCache without an everything.hcl succeeded")
 	}
 }
 

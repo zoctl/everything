@@ -1,7 +1,8 @@
 # The cache
 
-The cache is `$EVERYTHING_CACHE`, else `everything` in the user cache
-directory, shared by every workspace. It holds blobs (`cas/`), action
+The cache is `$EVERYTHING_CACHE`, else the `dir` of the workspace's
+`cache` block, else `everything` in the user cache directory, shared by
+every workspace. It holds blobs (`cas/`), action
 results (`ac/`), unpacked toolchains (`toolchains/`) and their caches
 (`caches/`, `GOCACHE` for go), toolchain archives a remote worker was
 sent (`archives/`), repos fetched from git (`repos/`), the Go module
@@ -25,10 +26,26 @@ its own `GOCACHE` of what it hasn't used in five days.
 
 ## Limits
 
+```hcl
+cache {
+  dir  = "/var/cache/everything"   # or under home with ~/, or relative to the repo
+  size = "20G"                     # 500M, 1.5GiB, bytes, or off; 10G without one
+  age  = "14d"                     # 12h, 90m, or off; 30d without one
+}
 ```
-EVERYTHING_CACHE_SIZE   10G by default: 500M, 1.5GiB, bytes, or off
-EVERYTHING_CACHE_AGE    30d by default: 12h, 90m, or off
+
+The main repo's `everything.hcl` has the block, and a new one is written
+with the default limits in it, there to be changed. The environment wins
+over the block, for one machine or one run:
+
 ```
+EVERYTHING_CACHE        dir
+EVERYTHING_CACHE_SIZE   size
+EVERYTHING_CACHE_AGE    age
+```
+
+Workspaces that share a cache each trim it to their own limits, so the
+smallest is the one that holds.
 
 The size is counted in the blocks the files take on disk. The age limit
 means the toolchains an upgrade left behind go after a month.
