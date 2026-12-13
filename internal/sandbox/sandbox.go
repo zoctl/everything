@@ -10,8 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
-	"time"
 )
 
 // A Spec is what runs and what it may use.
@@ -63,17 +61,6 @@ func Direct(ctx context.Context, s Spec) *exec.Cmd {
 	c.Dir, c.Env = s.Dir, s.Env
 	group(c)
 	return c
-}
-
-// group puts c in its own process group, killed whole when it's
-// stopped.
-func group(c *exec.Cmd) {
-	if c.SysProcAttr == nil {
-		c.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	c.SysProcAttr.Setpgid = true
-	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
-	c.WaitDelay = 5 * time.Second
 }
 
 func realPaths(ps []string) ([]string, error) {

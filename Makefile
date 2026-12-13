@@ -31,8 +31,10 @@ install: build
 test:
 	go test -race ./...
 
+# Windows gets no sandbox and no release, and still has to compile.
 vet:
 	go vet ./...
+	GOOS=windows go vet ./...
 
 cross:
 	@for p in $(PLATFORMS); do \
