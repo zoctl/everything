@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/build/constraint"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"io/fs"
 	"os"
@@ -52,7 +53,8 @@ type goPkg struct {
 	testImps   []string // the tests', in-package and _test
 	embeds     []string // files go:embed puts in the package
 	testEmbeds []string
-	testdata   bool // testdata has files the tests can read
+	testFiles  []string // files beside the tests that they name
+	testdata   bool     // testdata has files the tests can read
 }
 
 func (p *goPkg) target() string {
@@ -200,7 +202,7 @@ func readGoDir(r *build.Repo, dir string, m *goModule, c *scanCache) (*goPkg, []
 	var others []string
 	imports := map[string]bool{}
 	testImps := map[string]bool{}
-	var embeds, testEmbeds []string
+	var embeds, testEmbeds, testNames []string
 	names := map[string][]string{}
 	for _, e := range entries {
 		n := e.Name()
@@ -230,6 +232,7 @@ func readGoDir(r *build.Repo, dir string, m *goModule, c *scanCache) (*goPkg, []
 				testImps[i] = true
 			}
 			testEmbeds = append(testEmbeds, f.embeds...)
+			testNames = append(testNames, f.names...)
 			continue
 		}
 		names[f.pkg] = append(names[f.pkg], n)
@@ -263,6 +266,7 @@ func readGoDir(r *build.Repo, dir string, m *goModule, c *scanCache) (*goPkg, []
 	warns = append(warns, w...)
 	p.testEmbeds, w = resolveEmbeds(abs, testEmbeds)
 	warns = append(warns, w...)
+	p.testFiles = namedFiles(abs, entries, testNames, p.testdata)
 	sort.Strings(p.srcs)
 	sort.Strings(p.testSrcs)
 	return p, warns
@@ -306,6 +310,7 @@ type goFile struct {
 	imports []string
 	embeds  []string // go:embed patterns
 	build   []string // //go:build lines
+	names   []string // a test's strings that could name a file
 }
 
 // builds reports whether some build of a module whose go line is
@@ -347,6 +352,9 @@ func readGoFile(name string) (*goFile, error) {
 			gf.imports = append(gf.imports, p)
 		}
 	}
+	if strings.HasSuffix(name, "_test.go") {
+		gf.names = fileNames(fset, name, src)
+	}
 	if !bytes.Contains(src, []byte("//go:embed")) {
 		return gf, nil
 	}
@@ -370,6 +378,96 @@ func readGoFile(name string) (*goFile, error) {
 		}
 	}
 	return gf, nil
+}
+
+// fileNames lists the string literals in a test's source that could be
+// a file's path relative to its package, as in os.ReadFile("data.sh"):
+// go test runs a test in its package's directory. Which ones name a
+// file is up to namedFiles, at every load.
+func fileNames(fset *token.FileSet, name string, src []byte) []string {
+	var s scanner.Scanner
+	s.Init(fset.AddFile(name, -1, len(src)), src, nil, 0)
+	seen := map[string]bool{}
+	var out []string
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok != token.STRING {
+			continue
+		}
+		v, err := strconv.Unquote(lit)
+		if err != nil {
+			continue
+		}
+		v = strings.TrimPrefix(v, "./")
+		if seen[v] || !maybeFile(v) {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// maybeFile reports whether s could be a file below a package other
+// than a Go file, which the targets have anyway.
+func maybeFile(s string) bool {
+	if len(s) > 200 || s == "." || !fs.ValidPath(s) || strings.HasSuffix(s, ".go") {
+		return false
+	}
+	for _, r := range s {
+		if r < ' ' || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// namedFiles returns the names that are files in dir, whose entries
+// are those given: plain files or below a directory there, but not in
+// testdata when its glob has them already, or anywhere hidden.
+func namedFiles(dir string, entries []fs.DirEntry, names []string, testdata bool) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	files, dirs := map[string]bool{}, map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs[e.Name()] = true
+		} else {
+			files[e.Name()] = e.Type().IsRegular()
+		}
+	}
+	seen := map[string]bool{}
+	for _, n := range names {
+		first, _, sub := strings.Cut(n, "/")
+		if dotPath(n) || (testdata && first == "testdata") {
+			continue
+		}
+		if regular, ok := files[n]; ok && regular {
+			seen[n] = true
+			continue
+		}
+		// A link, or a file below a directory: only these need a stat.
+		if _, ok := files[n]; !ok && !(sub && dirs[first]) {
+			continue
+		}
+		if fi, err := os.Stat(filepath.Join(dir, filepath.FromSlash(n))); err == nil && fi.Mode().IsRegular() {
+			seen[n] = true
+		}
+	}
+	return keys(seen)
+}
+
+func dotPath(rel string) bool {
+	for _, e := range strings.Split(rel, "/") {
+		if strings.HasPrefix(e, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // satisfiable reports whether some set of tags without ignore, and with

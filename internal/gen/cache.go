@@ -13,7 +13,7 @@ import (
 
 // scanFormat changes whenever what readGoFile keeps does, so caches
 // from older versions go unread.
-const scanFormat = 1
+const scanFormat = 2
 
 // A scanCache keeps what readGoFile found in each Go file by its
 // absolute path, with the size and modification time it had, so the
@@ -32,6 +32,7 @@ type cachedFile struct {
 	Imports []string
 	Embeds  []string
 	Build   []string
+	Names   []string
 	Err     string
 }
 
@@ -83,7 +84,7 @@ func (c *scanCache) read(name string) (*goFile, error) {
 	if err != nil {
 		e.Err = err.Error()
 	} else {
-		e.Pkg, e.Imports, e.Embeds, e.Build = f.pkg, f.imports, f.embeds, f.build
+		e.Pkg, e.Imports, e.Embeds, e.Build, e.Names = f.pkg, f.imports, f.embeds, f.build, f.names
 	}
 	c.new[name] = e
 	return f, err
@@ -93,7 +94,7 @@ func (e cachedFile) goFile() (*goFile, error) {
 	if e.Err != "" {
 		return nil, cachedErr(e.Err)
 	}
-	return &goFile{pkg: e.Pkg, imports: e.Imports, embeds: e.Embeds, build: e.Build}, nil
+	return &goFile{pkg: e.Pkg, imports: e.Imports, embeds: e.Embeds, build: e.Build, names: e.Names}, nil
 }
 
 type cachedErr string

@@ -44,6 +44,9 @@ type Change struct {
 type Result struct {
 	Changes  []Change
 	Warnings []string
+	// Inferring are the repos Run left alone: they infer their Go
+	// targets, so they need no BUILD.hcl for them.
+	Inferring []*build.Repo
 }
 
 // Options limits what Run writes.
@@ -104,6 +107,8 @@ func infer(w *build.Workspace, c *scanCache) (*build.Inference, error) {
 		}
 	}
 	for _, s := range scans {
+		dirs, _ := w.Dirs(s.repo)
+		ownFiles(s.pkgs, s.mods, dirs)
 		want := map[string][]Rule{}
 		for _, m := range s.mods {
 			srcs := []string{"go.mod"}
@@ -122,14 +127,42 @@ func infer(w *build.Workspace, c *scanCache) (*build.Inference, error) {
 	return inf, nil
 }
 
+// ownFiles keeps each package's test files to those it owns: not in
+// another package's directory or one the loader skips, which a
+// BUILD.hcl couldn't name.
+func ownFiles(pkgs []*goPkg, mods []*goModule, dirs []string) {
+	seen := map[string]bool{}
+	for _, d := range dirs {
+		seen[d] = true
+	}
+	other := map[string]bool{}
+	for _, p := range pkgs {
+		other[p.dir] = true
+	}
+	for _, m := range mods {
+		other[m.dir] = true
+	}
+	for _, p := range pkgs {
+		var keep []string
+	files:
+		for _, f := range p.testFiles {
+			for d := path.Dir(f); d != "."; d = path.Dir(d) {
+				full := path.Join(p.dir, d)
+				if other[full] || !seen[full] || exists(filepath.Join(p.mod.repo.Dir, filepath.FromSlash(full), build.BuildFile)) {
+					continue files
+				}
+			}
+			keep = append(keep, f)
+		}
+		p.testFiles = keep
+	}
+}
+
 // Run reads the workspace's config and source tree and works out the
-// BUILD.hcl changes. It writes nothing: Apply does.
-//
-// In a repo that infers its targets (the default), the BUILD.hcl files
-// gen writes hold what the loader sees: a Go target already there keeps
-// its srcs and deps and gains the inferred ones, and nothing goes. With
-// infer = false, gen owns the Go targets' srcs and deps, and removes the
-// targets it no longer finds.
+// BUILD.hcl changes in the repos with infer = false, where gen owns the
+// Go targets' srcs and deps and removes the targets it no longer finds.
+// A repo that infers its targets (the default) has nothing to write
+// down. Run writes nothing: Apply does.
 func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics) {
 	w, diags := build.LoadConfig(root)
 	if diags.HasErrors() {
@@ -149,6 +182,12 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 		res.Warnings = append(res.Warnings, inf.Warnings[r]...)
 	}
 	for _, r := range w.Repos {
+		if r.Infer {
+			if inDirs(r.Dir, opts.Dirs) || under(opts.Dirs, r.Dir) {
+				res.Inferring = append(res.Inferring, r)
+			}
+			continue
+		}
 		want := inf.Targets[r]
 		dirs, _ := w.Dirs(r)
 		for _, dir := range dirs {
@@ -168,7 +207,7 @@ func Run(root string, opts Options) (*build.Workspace, *Result, hcl.Diagnostics)
 			if old == nil && len(want[dir]) == 0 {
 				continue
 			}
-			out, warns, err := merge(file, old, want[dir], r.Infer)
+			out, warns, err := merge(file, old, want[dir])
 			res.Warnings = append(res.Warnings, warns...)
 			if err != nil {
 				res.Warnings = append(res.Warnings, err.Error())
@@ -192,6 +231,16 @@ func inDirs(abs string, dirs []string) bool {
 	}
 	for _, d := range dirs {
 		if abs == d || strings.HasPrefix(abs, d+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// under reports whether one of dirs is at or below abs.
+func under(dirs []string, abs string) bool {
+	for _, d := range dirs {
+		if inDirs(d, []string{abs}) {
 			return true
 		}
 	}
@@ -253,7 +302,7 @@ func goRules(p *goPkg, byImport map[string]*goPkg, mods []*goModule) ([]Rule, []
 		if len(p.srcs) > 0 {
 			d = sortLabels(append(d, ":"+name))
 		}
-		r := Rule{Kind: build.KindGoTest, Name: name + "_test", Srcs: union(p.testSrcs, p.testEmbeds), Deps: d}
+		r := Rule{Kind: build.KindGoTest, Name: name + "_test", Srcs: union(union(p.testSrcs, p.testEmbeds), p.testFiles), Deps: d}
 		if p.testdata {
 			r.Globs = []string{"testdata/**"}
 		}

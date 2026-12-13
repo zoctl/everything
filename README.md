@@ -228,7 +228,10 @@ Each directory of Go files gets a `go_library` (a `go_binary` for
 `//greet` means `//greet:greet`, and a `go_test` for its `_test.go`
 files. `srcs` are the Go files and the files beside them that `go
 build` compiles (`.s`, `.c`, `.h`, ...), plus what `//go:embed` takes,
-even from below another package; a test also gets its `testdata/`.
+even from below another package. A test also gets its `testdata/` and
+the files its `_test.go` files name in a string, as in
+`os.ReadFile("run.sh")` or `"fixtures/in.json"`, when they're in its
+package: `go test` runs it in the package's directory.
 Files behind a build constraint no build meets are left out, like
 `//go:build ignore`, or `!go1.24` in a module whose `go` line is 1.24
 or later; files for other platforms aren't.
@@ -268,13 +271,14 @@ there, and its targets are only those in its `BUILD.hcl` files.
 
 ### Writing them down
 
-`everything gen` writes the inferred targets into `BUILD.hcl` files,
-for a repo that wants them in the tree (with `infer = false`) or for
-Bazel to read. Comments and every other target stay.
+A repo that infers needs none of this: its Go targets are worked out
+on every load and kept nowhere, so the only `BUILD.hcl` files in it are
+the ones written by hand, and `gen` leaves it alone and says so.
 
-Where a repo still infers, a Go target already in a file keeps its
-`srcs` and `deps` and gains the inferred ones, and nothing goes: the
-file says what the loader sees. With `infer = false`, gen owns the Go
+`everything gen` is for a repo that wants its targets in the tree, to
+review them or for Bazel to read: with `infer = false` in its
+`everything.hcl`, it writes what inference would find into `BUILD.hcl`
+files. Comments and every other target stay. gen owns the Go
 targets' `srcs` and `deps`: running it again updates them, adds what's
 new and drops Go targets whose packages are gone, and a `BUILD.hcl`
 left empty goes too. A `# keep` comment above a target, or beside its
@@ -326,12 +330,17 @@ from the environment `everything` runs in.
 
 Actions are hermetic: each runs in an OS sandbox, `sandbox-exec` on
 macOS and user, mount, network and PID namespaces on Linux. It can't
-reach the network (but loopback) and can't write outside its own
-directory and its toolchains' caches. On Linux it sees only the system's
-`/usr`, `/bin`, `/lib` and `/etc`, its inputs and its toolchains; on
+reach the network (but loopback and Unix sockets in its own directories)
+and can't write outside its own directory, its toolchains' caches and
+`/tmp`. On Linux it sees only the system's `/usr`, `/bin`, `/lib` and
+`/etc`, its inputs and its toolchains, and gets a `/tmp` of its own; on
 macOS reads of `/Users`, `/Volumes`, `/opt`, `/usr/local`,
-`/Applications` and the temporary directories are refused too, so
-Homebrew's tools and the workspace's other files aren't there. A target
+`/Applications` and the per-user temporary directories are refused too,
+so Homebrew's tools and the workspace's other files aren't there.
+`sandbox-exec` can't give an action a `/tmp` of its own, so there
+actions share the host's, which tests use for socket paths short
+enough for macOS, but not the sockets launchd and tmux keep in it
+(`ssh-agent`'s among them). A target
 tagged `requires-network` gets the network. Where there's no sandbox
 (Linux with unprivileged user namespaces turned off, say), `-sandbox=false`
 runs actions without it, and nothing they make is cached.

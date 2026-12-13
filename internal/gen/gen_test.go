@@ -68,7 +68,8 @@ func gen(t *testing.T, root string) *Result {
 }
 
 var workspace = map[string]string{
-	"main/everything.hcl": "ignore = [\"node_modules\"]\n\nrepo \"lib\" {\n  path = \"../lib\"\n}\n",
+	"main/everything.hcl": "ignore = [\"node_modules\"]\ninfer  = false\n\nrepo \"lib\" {\n  path = \"../lib\"\n}\n",
+	"lib/everything.hcl":  "infer = false\n",
 	"main/go.mod":         "module example.com/app // the app\n\ngo 1.22\n",
 	"main/go.sum":         "",
 	"main/cmd/app/main.go": `package main
@@ -273,47 +274,90 @@ go_test "custom" {
 	}
 }
 
-// With inferred targets, gen keeps what a BUILD.hcl adds and takes
-// nothing away, and says nothing changed the second time.
-func TestGenAdds(t *testing.T) {
+// A repo that infers its targets needs none written down: gen leaves
+// its BUILD.hcl files as they are, writes no others, and says why.
+func TestGenLeavesInferringRepos(t *testing.T) {
 	dir := tempDir(t)
+	hand := "go_test \"a_test\" {\n  srcs = [\"//deploy:agent.yaml\"]\n}\n"
 	write(t, dir, map[string]string{
 		"everything.hcl":    "",
 		"go.mod":            "module example.com/x\n",
 		"a/a.go":            "package a\n",
 		"a/a_test.go":       "package a\n",
-		"a/testdata/x":      "",
 		"deploy/agent.yaml": "",
-		"a/BUILD.hcl":       "go_test \"a_test\" {\n  srcs = [\"//deploy:agent.yaml\"]\n  deps = [\"//b\"]\n}\n\ngo_library \"gone\" {\n  srcs = [\"a.go\"]\n}\n",
+		"a/BUILD.hcl":       hand,
 		"b/b.go":            "package b\n",
 	})
+	res := gen(t, dir)
+	if len(res.Changes) != 0 {
+		t.Errorf("changes: %+v", res.Changes)
+	}
+	if len(res.Inferring) != 1 || res.Inferring[0].Dir != dir {
+		t.Errorf("inferring: %+v", res.Inferring)
+	}
+	if got := read(t, filepath.Join(dir, "a/BUILD.hcl")); got != hand {
+		t.Errorf("a/BUILD.hcl:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "b/BUILD.hcl")); !os.IsNotExist(err) {
+		t.Errorf("b/BUILD.hcl: %v", err)
+	}
+}
+
+// A test gets the files beside it that its strings name, as go test
+// finds them in the package's directory.
+func TestTestNamesFiles(t *testing.T) {
+	dir := tempDir(t)
+	write(t, dir, map[string]string{
+		"everything.hcl": "infer = false\n",
+		"go.mod":         "module example.com/x\n",
+		"a/a.go":         "package a\n",
+		"a/a_test.go": "package a\n\nimport \"os\"\n\nvar _, _ = os.ReadFile(\"run.sh\")\n\n" +
+			"var names = []string{`./fixtures/x.json`, \"testdata/in.json\", \"../up.txt\", \"missing.txt\", \"fixtures\", \".hidden\", \"b.go\", \"sub/y.txt\"}\n",
+		"a/run.sh":           "",
+		"a/README.md":        "",
+		"a/b.go":             "package a\n",
+		"a/.hidden":          "",
+		"a/fixtures/x.json":  "{}",
+		"a/testdata/in.json": "{}",
+		"a/sub/sub.go":       "package sub\n",
+		"a/sub/y.txt":        "",
+		"up.txt":             "",
+		"a/main_test.go":     "package a\n\nconst s = \"README.md is not\\nnamed\"\n",
+	})
 	gen(t, dir)
+	got := read(t, filepath.Join(dir, "a/BUILD.hcl"))
 	want := `go_test "a_test" {
   srcs = concat([
-    "//deploy:agent.yaml",
     "a_test.go",
+    "fixtures/x.json",
+    "main_test.go",
+    "run.sh",
   ], glob(["testdata/**"]))
   deps = [
     ":a",
     "//:go_mod",
-    "//b",
   ]
-}
-
-go_library "gone" {
-  srcs = ["a.go"]
-}
-
-go_library "a" {
-  srcs = ["a.go"]
-  deps = ["//:go_mod"]
-}
-`
-	if got := read(t, filepath.Join(dir, "a/BUILD.hcl")); got != want {
+}`
+	if !strings.Contains(got, want) {
 		t.Errorf("a/BUILD.hcl:\n%s\nwant:\n%s", got, want)
 	}
-	if res := gen(t, dir); len(res.Changes) != 0 {
-		t.Errorf("second gen changes %+v", res.Changes)
+	// The inferred target is the same, from the cache too.
+	cache := t.TempDir()
+	for i := 0; i < 2; i++ {
+		os.WriteFile(filepath.Join(dir, "everything.hcl"), nil, 0o644)
+		w, diags := build.LoadWith(dir, CachedInfer(cache))
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		var srcs []string
+		for _, tg := range w.Targets {
+			if tg.Label.String() == "//a:a_test" {
+				srcs = tg.Srcs
+			}
+		}
+		if s := strings.Join(srcs, " "); !strings.Contains(s, "a/run.sh") || !strings.Contains(s, "a/fixtures/x.json") || strings.Contains(s, "y.txt") || strings.Contains(s, "README") {
+			t.Errorf("load %d: srcs %s", i, s)
+		}
 	}
 }
 
@@ -351,7 +395,7 @@ func TestGenDirs(t *testing.T) {
 func TestGenWarnings(t *testing.T) {
 	dir := tempDir(t)
 	write(t, dir, map[string]string{
-		"everything.hcl": "",
+		"everything.hcl": "infer = false\n",
 		"go.mod":         "module example.com/x\n",
 		"a/a.go":         "package a\n\nimport \"example.com/x/missing\"\n",
 		"b/b.go":         "package b\n",

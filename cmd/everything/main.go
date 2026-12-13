@@ -436,13 +436,13 @@ func (a *app) path(args []string) int {
 
 func (a *app) gen(args []string) int {
 	fs := a.flags("gen", "[-check] [dirs]", `Writes the go_module, go_library, go_binary and go_test targets the
-loader infers from go.mod and Go files into each package's BUILD.hcl,
-for anyone who wants them in the tree. Where a repo infers its targets,
-a Go target already there keeps its srcs and deps and gains the
-inferred ones; with infer = false in its everything.hcl, gen owns them
-and removes targets it no longer finds. Other targets and comments
-stay; "# keep" on a target or on its srcs or deps leaves it alone. With
-dirs, only BUILD.hcl files at or below them change. Then it loads the
+loader would infer from go.mod and Go files into each package's
+BUILD.hcl, in repos with infer = false in their everything.hcl. A repo
+that infers its targets (the default) needs none of them written down,
+so gen leaves it alone. gen owns the Go targets' srcs and deps and
+removes targets it no longer finds. Other targets and comments stay;
+"# keep" on a target or on its srcs or deps leaves it alone. With dirs,
+only BUILD.hcl files at or below them change. Then it loads the
 workspace and checks it.`)
 	check := fs.Bool("check", false, "change nothing; list the BUILD.hcl files that are out of date and exit 1 if any are")
 	dirs, err := parse(fs, args)
@@ -471,6 +471,13 @@ workspace and checks it.`)
 	}
 	for _, warn := range res.Warnings {
 		fmt.Fprintln(a.stderr, "everything gen:", a.rel(w.Root, warn))
+	}
+	for _, r := range res.Inferring {
+		name := "this repo"
+		if r.Name != "" {
+			name = "@" + r.Name
+		}
+		fmt.Fprintf(a.stderr, "everything gen: %s infers its Go targets, so they need no BUILD.hcl (everything targets lists them); infer = false in its %s makes gen write them\n", name, build.ConfigFile)
 	}
 	a.warned = true
 	for _, c := range res.Changes {

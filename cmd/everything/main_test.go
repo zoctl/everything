@@ -213,15 +213,25 @@ func TestGen(t *testing.T) {
 	if out, _, code := everything(t, "-C", dir, "deps", "//cmd/x"); code != 0 || out != "//:go_mod\n//a:a\n" {
 		t.Errorf("deps //cmd/x = %d %q", code, out)
 	}
-	// gen writes them out for those who want the files.
+	// So gen has nothing to write, and says why.
+	if out, errs, code := everything(t, "-C", dir, "gen"); code != 0 || out != "" || !strings.Contains(errs, "this repo infers its Go targets") {
+		t.Errorf("gen while inferring = %d %q, stderr %q", code, out, errs)
+	}
+	// With infer = false, gen writes them out.
+	os.WriteFile(filepath.Join(dir, "everything.hcl"), []byte("infer = false\n"), 0o644)
 	if out, errs, code := everything(t, "-C", dir, "gen", "-check"); code != 1 || out != "stale  BUILD.hcl\nstale  a/BUILD.hcl\nstale  cmd/x/BUILD.hcl\n" {
 		t.Errorf("gen -check = %d %q, stderr %q", code, out, errs)
 	}
+	if out, errs, code := everything(t, "-C", dir, "gen"); code != 0 || out != "new    BUILD.hcl\nnew    a/BUILD.hcl\nnew    cmd/x/BUILD.hcl\n" {
+		t.Errorf("gen = %d %q, stderr %q", code, out, errs)
+	}
+	os.Remove(filepath.Join(dir, "a", "BUILD.hcl"))
+	os.Remove(filepath.Join(dir, "cmd", "x", "BUILD.hcl"))
 	if out, errs, code := everything(t, "-C", filepath.Join(dir, "a"), "gen", "."); code != 0 || out != "new    a/BUILD.hcl\n" {
 		t.Errorf("gen . = %d %q, stderr %q", code, out, errs)
 	}
-	if out, errs, code := everything(t, "-C", dir, "gen"); code != 0 || out != "new    BUILD.hcl\nnew    cmd/x/BUILD.hcl\n" {
-		t.Errorf("gen = %d %q, stderr %q", code, out, errs)
+	if out, errs, code := everything(t, "-C", dir, "gen"); code != 0 || out != "new    cmd/x/BUILD.hcl\n" {
+		t.Errorf("gen again = %d %q, stderr %q", code, out, errs)
 	}
 	if out, errs, code := everything(t, "-C", dir, "gen", "-check"); code != 0 || out != "" {
 		t.Errorf("gen -check after gen = %d %q, stderr %q", code, out, errs)
@@ -229,6 +239,7 @@ func TestGen(t *testing.T) {
 	for _, f := range []string{"BUILD.hcl", "a/BUILD.hcl", "cmd/x/BUILD.hcl"} {
 		os.Remove(filepath.Join(dir, f))
 	}
+	os.WriteFile(filepath.Join(dir, "everything.hcl"), nil, 0o644)
 	// What inference leaves out shows on every load, once.
 	os.WriteFile(filepath.Join(dir, "a", "b.go"), []byte("package b\n"), 0o644)
 	if out, errs, code := everything(t, "-C", dir, "targets"); code != 0 || out != "//:go_mod\n//cmd/x:x\n" || errs != "everything: warning: //cmd/x imports example.com/x/a: module example.com/x (//) has no such package\neverything: warning: a: more than one package: a (a.go), b (b.go)\n" {
@@ -236,7 +247,7 @@ func TestGen(t *testing.T) {
 	}
 	os.Remove(filepath.Join(dir, "a", "b.go"))
 
-	// What gen wrote builds and tests with the Go kinds' own cmds and a
+	// The inferred targets build and test with the Go kinds' own cmds and a
 	// go toolchain, here one running the host's go, which only works
 	// outside the sandbox. make examples runs a real one in it.
 	goTC := hostGo(t)
