@@ -47,3 +47,36 @@ func TestNoHostSocketsInTmp(t *testing.T) {
 		t.Fatal("wrote in a host socket directory")
 	}
 }
+
+// Reads are refused unless they're of the system or what the sandbox
+// is given, wherever the file is: not only in the places people's
+// files usually are.
+func TestReadsOnlyTheSystem(t *testing.T) {
+	scratch := t.TempDir()
+	for _, f := range []string{"/private/etc/hosts", "/bin/sh", "/usr/share/zoneinfo/UTC", "/System/Library/CoreServices/SystemVersion.plist"} {
+		if _, err := os.ReadFile(f); err != nil {
+			continue
+		}
+		if err := run(t, scratch, "read", f); err != nil {
+			t.Errorf("reading %s: %v", f, err)
+		}
+	}
+	denied := 0
+	for _, f := range []string{
+		"/Library/Preferences/.GlobalPreferences.plist",
+		"/Library/Preferences/com.apple.loginwindow.plist",
+		"/Library/Keychains/System.keychain",
+		"/private/var/log/install.log",
+	} {
+		if _, err := os.ReadFile(f); err != nil {
+			continue
+		}
+		denied++
+		if err := run(t, scratch, "read", f); err == nil {
+			t.Errorf("read %s, which isn't the system's to hand out", f)
+		}
+	}
+	if denied == 0 {
+		t.Skip("none of the files to refuse is readable here")
+	}
+}

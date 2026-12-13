@@ -41,10 +41,14 @@ macOS and user, mount, network and PID namespaces on Linux. It can't
 reach the network (but loopback and Unix sockets in its own directories)
 and can't write outside its own directory, its toolchains' caches and
 `/tmp`. On Linux it sees only the system's `/usr`, `/bin`, `/lib` and
-`/etc`, its inputs and its toolchains, and gets a `/tmp` of its own; on
-macOS reads of `/Users`, `/Volumes`, `/opt`, `/usr/local`,
-`/Applications` and the per-user temporary directories are refused too,
-so Homebrew's tools and the workspace's other files aren't there.
+`/etc`, its inputs and its toolchains, and gets a `/tmp` of its own. On
+macOS it can read only the system (`/usr` without `/usr/local`, `/bin`,
+`/sbin`, `/System`, `/etc`, the time zones and Apple's command line
+tools in `/Library/Developer/CommandLineTools`), its inputs and its
+toolchains: not `/Users`, `/Applications`, `/opt`, other volumes, the
+rest of `/Library` or anything else on the disk, so Homebrew's tools,
+Xcode and the workspace's other files aren't there. It can still stat
+them: only reading a file or listing a directory is refused.
 `sandbox-exec` can't give an action a `/tmp` of its own, so there
 actions share the host's, which tests use for socket paths short
 enough for macOS, but not the sockets launchd and tmux keep in it

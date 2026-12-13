@@ -7,9 +7,19 @@ import (
 	"strings"
 )
 
-// hidden are what macOS sandboxes can't read, besides what Spec allows:
-// where people's files, other installed tools and temporary files are.
-var hidden = []string{"/Users", "/Volumes", "/opt", "/usr/local", "/Applications", "/private/var/folders", "/Library/Caches"}
+// system is all of the host a macOS sandbox can read, besides what Spec
+// allows: the system itself and the command line tools /usr/bin's
+// programs hand over to. People's files, other installed tools, other
+// volumes and the per-user temporary directories aren't in it.
+var system = []string{
+	"/usr", "/bin", "/sbin", "/System", "/dev",
+	"/Library/Apple", "/Library/Developer/CommandLineTools",
+	"/private/etc", "/private/var/select",
+	"/private/var/db/timezone", "/private/var/db/xcode_select_link",
+}
+
+// hidden are the parts of system that aren't the system's.
+var hidden = []string{"/usr/local"}
 
 // sharedTmp is /tmp, which every sandbox can use: sandbox-exec can't give
 // one its own, as Linux does, and tests write there for short Unix
@@ -22,7 +32,7 @@ const hostSockets = `^/private/tmp/(com[.]apple[.]launchd[.]|tmux-)`
 
 // command runs s under sandbox-exec, with a profile that denies the
 // network but loopback and Unix sockets in what it can write, writes
-// outside s.Writable and /tmp, and reads of hidden outside s.Writable and
+// outside s.Writable and /tmp, and reads outside system, s.Writable and
 // s.Readable. Paths go in as parameters, so the profile never needs
 // quoting.
 func command(ctx context.Context, s Spec) (*exec.Cmd, error) {
@@ -50,6 +60,13 @@ func command(ctx context.Context, s Spec) (*exec.Cmd, error) {
 	p.WriteString("  (regex #\"^/dev/tty\") (regex #\"^/dev/fd/\")\n")
 	for _, w := range s.Writable {
 		fmt.Fprintf(&p, "  (subpath %s)\n", param(w))
+	}
+	// Reads are refused unless listed. Only a file's data: its
+	// metadata stays, as walking to a path stats every directory on
+	// the way.
+	p.WriteString(")\n(deny file-read-data)\n(allow file-read-data\n  (literal \"/\")\n")
+	for _, d := range system {
+		fmt.Fprintf(&p, "  (subpath %q)\n", d)
 	}
 	p.WriteString(")\n(deny file-read-data\n")
 	for _, h := range hidden {
