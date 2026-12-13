@@ -37,6 +37,12 @@ type Job struct {
 	Tools      *fetch.Tools
 	Network    bool          // let it reach the network
 	Timeout    time.Duration // 0 for none
+	// Dirs are directories of the input root to make even when no file
+	// is in them, by their slash paths.
+	Dirs []string
+	// Prepare, when set, is called with the input root once its files
+	// are there and before the command runs, outside the sandbox.
+	Prepare func(root string) error
 }
 
 // Local runs actions in sandboxes on this machine.
@@ -86,6 +92,20 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 	}
 	if err := os.MkdirAll(wd, 0o755); err != nil {
 		return nil, nil, err
+	}
+	for _, d := range j.Dirs {
+		p, err := inside(root, d)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			return nil, nil, err
+		}
+	}
+	if j.Prepare != nil {
+		if err := j.Prepare(root); err != nil {
+			return nil, nil, err
+		}
 	}
 	outputs := outputPaths(cmd)
 	for _, o := range outputs {

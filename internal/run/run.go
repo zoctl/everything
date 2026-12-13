@@ -269,6 +269,7 @@ type runner struct {
 	mu       sync.Mutex
 	sources  map[string]File // by absolute path, Path unset
 	archives map[string]archive
+	sending  sync.Mutex // held while an archive is fetched and uploaded
 	warned   bool
 }
 
@@ -387,7 +388,14 @@ func (r *runner) run(ctx context.Context, n *node) Event {
 			ev.Err = err
 			return ev
 		}
-		if !r.local.NoSandbox || remote {
+		keep := !r.local.NoSandbox
+		if remote {
+			// The server caches what its sandboxed workers make and
+			// nothing else, and so does this cache.
+			kept, err := r.remote.ActionResult(ctx, key)
+			keep = err == nil && kept != nil
+		}
+		if keep {
 			if err := r.store.PutAction(key, res); err != nil {
 				ev.Err = err
 				return ev
@@ -472,6 +480,9 @@ func (r *runner) sendArchive(ctx context.Context, name, platform string) error {
 	if tc == nil {
 		return fmt.Errorf("toolchain %q isn't fetched for %s", name, platform)
 	}
+	// One at a time: the actions that start together want the same one.
+	r.sending.Lock()
+	defer r.sending.Unlock()
 	r.mu.Lock()
 	_, done := r.archives[tc.Key]
 	r.mu.Unlock()
