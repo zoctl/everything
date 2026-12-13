@@ -157,7 +157,10 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 	for _, tc := range j.Toolchains {
 		j.Tools.Use(tc)
 		dirs = append(dirs, tc.Dirs...)
-		spec.Readable = append(spec.Readable, tc.Dir)
+		spec.Readable = append(spec.Readable, tc.Readable...)
+		if tc.UserTemp {
+			spec.Writable = append(spec.Writable, sandbox.UserDirs()...)
+		}
 		if len(tc.Caches) > 0 {
 			spec.Writable = append(spec.Writable, tc.CacheDir())
 		}

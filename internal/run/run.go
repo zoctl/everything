@@ -97,7 +97,7 @@ type Remote interface {
 // SystemPath is PATH in every action's key. The toolchains' directories
 // go in front of it when the action runs; their keys are in its
 // platform.
-const SystemPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+const SystemPath = fetch.SystemPath
 
 // NetworkTag on a target lets its action use the network.
 const NetworkTag = "requires-network"
@@ -164,6 +164,7 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 	// works out the keys, and the first action that does run here
 	// unpacks the toolchains and downloads the Go modules.
 	f.KeysOnly = opts.Remote != nil
+	f.NoSandbox = opts.NoSandbox
 	tools, err := f.All(ctx, w, g, roots)
 	if err != nil {
 		return nil, err
@@ -475,7 +476,7 @@ func (r *runner) localRun(ctx context.Context, n *node, cmd *reapi.Command, file
 	j := Job{Cmd: cmd, Files: files, Tools: tools, Network: hasTag(n.t, NetworkTag)}
 	for _, name := range n.t.Toolchains {
 		tc := tools.Toolchains[name]
-		if tc == nil || tc.Dir == "" {
+		if tc == nil || tc.Dir == "" && !tc.System {
 			return nil, nil, fmt.Errorf("toolchain %q isn't unpacked here", name)
 		}
 		j.Toolchains = append(j.Toolchains, tc)
@@ -534,6 +535,9 @@ func (r *runner) sendArchive(ctx context.Context, name, platform string) error {
 	tc := r.tools.Get(name, platform)
 	if tc == nil {
 		return fmt.Errorf("toolchain %q isn't fetched for %s", name, platform)
+	}
+	if tc.System {
+		return nil // the worker's own
 	}
 	// One at a time: the actions that start together want the same one.
 	r.sending.Lock()

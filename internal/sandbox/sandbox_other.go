@@ -9,6 +9,10 @@ import (
 	"runtime"
 )
 
+// UserDirs is nothing here: only macOS has per-user directories tools
+// write to whatever TMPDIR says.
+func UserDirs() []string { return nil }
+
 // Env is what a command here needs in its environment besides its own.
 func Env() []string { return nil }
 

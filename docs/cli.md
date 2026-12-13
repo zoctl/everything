@@ -9,7 +9,7 @@ everything graph   [-o dot|json] [patterns]
 everything gen     [-check] [dirs]
 everything fmt     [-check] [paths]
 everything repo    [add name path|url [-rev r]]
-everything fetch   patterns
+everything fetch   [-sandbox=false] patterns
 everything build   [-j n] [-k] [-sandbox=false] [-remote-cache url] [-remote-exec url] patterns
 everything test    [-j n] [-k] [-sandbox=false] [-remote-cache url] [-remote-exec url] patterns
 everything clean   [-cache]
@@ -17,7 +17,7 @@ everything gc      [-size n] [-age d] [-n] [-v]
 everything init    [dir]
 everything lock    [-upgrade]
 everything serve   [-listen addr] [-dir dir] [-token-file file] [-users file] [-tls-cert file -tls-key file [-tls-client-ca file]]
-everything worker  [-j n] [-platform k=v,...] [-token-file file] [-ca file] [-cert file -key file] grpc://host:port
+everything worker  [-j n] [-platform k=v,...] [-system paths] [-user-temp] [-token-file file] [-ca file] [-cert file -key file] grpc://host:port
 everything token   [-role roles] [-users file] name
 ```
 
@@ -28,7 +28,8 @@ everything they depend on, as Graphviz (`| dot -Tsvg`) or JSON with
 each edge's kind (`dep`, `src` or `tool`). `targets -o json` prints
 targets with their files, refs, command and the line that defines them.
 `fetch` gets what the targets' actions need from the network, as
-`build` would first, and prints each toolchain's directory. `init`
+`build` would first, and prints each toolchain's directory, or what a
+system one's probe printed. `init`
 writes an `everything.hcl` as a new repo gets one. `lock` picks what
 every toolchain needs into `everything.hcl.lock` and prints their
 versions ([toolchains.md](toolchains.md)). `fmt` formats `everything.hcl` and `BUILD.hcl`

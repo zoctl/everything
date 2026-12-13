@@ -1,7 +1,11 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +15,7 @@ import (
 	"time"
 
 	"github.com/zoctl/everything/internal/auth"
+	"github.com/zoctl/everything/internal/build"
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/fetch"
 	"github.com/zoctl/everything/internal/remote"
@@ -409,5 +414,94 @@ func TestTokens(t *testing.T) {
 	time.Sleep(1100 * time.Millisecond)
 	if _, errs := build(gone); !strings.Contains(errs, "warning: the remote cache "+url) || !strings.Contains(errs, "UNAUTHENTICATED") {
 		t.Errorf("bob's build once he's out of the file: stderr %q", errs)
+	}
+}
+
+// TestRemoteToolchains runs, on a worker, an action with a toolchain
+// its install puts together and one with the worker's own tools.
+func TestRemoteToolchains(t *testing.T) {
+	needSandbox(t)
+	url := serveRemote(t, "")
+	for _, v := range []string{"EVERYTHING_REMOTE_CACHE", "EVERYTHING_REMOTE_EXEC", "EVERYTHING_REMOTE_TOKEN", "EVERYTHING_REMOTE_TOKEN_FILE", "EVERYTHING_REMOTE_CA"} {
+		t.Setenv(v, "")
+	}
+	host := t.TempDir()
+	bin := filepath.Join(host, "sdk", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "tool"), []byte("#!/bin/sh\necho tool 1.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for name, body := range map[string]string{"parts/a/hello": "#!/bin/sh\necho hello\n", "parts/b/world": "#!/bin/sh\necho world\n"} {
+		tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg})
+		tw.Write([]byte(body))
+	}
+	tw.Close()
+	archive := filepath.Join(host, "parts.tar")
+	if err := os.WriteFile(archive, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	start := func(o worker.Options) {
+		t.Helper()
+		client, err := remote.Dial(url, rpc.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.Dir, o.Jobs = t.TempDir(), 2
+		w, err := worker.New(client, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); w.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done; client.Close(); fetch.RemoveAll(o.Dir) })
+	}
+	start(worker.Options{System: []string{filepath.Join(host, "sdk")}})
+
+	ws := remoteWorkspace(t, fmt.Sprintf(`
+toolchain "parts" {
+  url     = "file://%s"
+  sha256  = { %s = "%x" }
+  strip   = "parts"
+  install = "mkdir \"$OUT_DIR/bin\" && cp a/hello b/world \"$OUT_DIR/bin/\""
+}
+
+toolchain "sdk" {
+  system = true
+  path   = ["%s"]
+  probe  = "tool --version"
+}
+`, archive, build.Platform(), sha256.Sum256(buf.Bytes()), bin))
+	if err := os.WriteFile(filepath.Join(ws, "BUILD.hcl"), []byte(`
+genrule "parts" {
+  outs       = ["parts.txt"]
+  toolchains = ["parts"]
+  cmd        = "{ hello; world; } > $OUT"
+}
+
+genrule "sdk" {
+  outs       = ["sdk.txt"]
+  toolchains = ["sdk"]
+  cmd        = "tool > $OUT"
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fresh(t)
+	t.Cleanup(func() { fetch.RemoveAll(os.Getenv("EVERYTHING_CACHE")) })
+	t.Setenv("EVERYTHING_REMOTE_EXEC", url)
+	out, errs, code := everything(t, "-C", ws, "build", "//...")
+	if code != 0 || !strings.HasSuffix(errs, "2 actions: 2 ran, 0 cached; 2 remote\n") {
+		t.Fatalf("build on the server = %d %q, stderr %q", code, out, errs)
+	}
+	for name, want := range map[string]string{"parts.txt": "hello\nworld\n", "sdk.txt": "tool 1.0\n"} {
+		if got, err := os.ReadFile(filepath.Join(ws, ".everything", "out", name)); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v, want %q", name, got, err, want)
+		}
 	}
 }

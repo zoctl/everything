@@ -39,6 +39,13 @@ type Options struct {
 	// NoSandbox runs actions without the OS sandbox. The server doesn't
 	// cache what such a worker makes.
 	NoSandbox bool
+	// System are the host's paths an action's system toolchains may
+	// name, each or anything under it, and UserTemp lets one have the
+	// per-user temporary directories. A build file a client sends
+	// can't open more of this machine than that: without System an
+	// action with a system toolchain is refused.
+	System   []string
+	UserTemp bool
 	// Timeout is the longest an action runs, whatever it asks for; 0
 	// for no limit.
 	Timeout time.Duration
@@ -87,7 +94,7 @@ func New(client *remote.Client, opts Options) (*Worker, error) {
 		client:  client,
 		store:   store,
 		local:   &run.Local{Store: store, Sandboxes: sandboxes, NoSandbox: opts.NoSandbox},
-		fetcher: &fetch.Fetcher{Dir: opts.Dir, Log: opts.Log},
+		fetcher: &fetch.Fetcher{Dir: opts.Dir, Log: opts.Log, NoSandbox: opts.NoSandbox},
 	}
 	props := map[string]string{"OSFamily": build.OSFamily(runtime.GOOS), "ISA": build.ISA(runtime.GOARCH)}
 	for k, v := range opts.Platform {
@@ -517,12 +524,53 @@ func (w *Worker) goProxy(instance, toolchain string) fetch.GoProxy {
 	}
 }
 
-// toolchain returns the toolchain a key names, unpacked here, fetching
-// its archive from the server the first time.
+// allowed refuses a system toolchain that names more of this machine
+// than Options.System and Options.UserTemp give. Paths are compared as
+// they resolve, so a link under one of them doesn't lead out of it.
+func (w *Worker) allowed(name, key string) error {
+	k, err := fetch.ParseKey(key)
+	if err != nil || k.System == nil {
+		return nil // an archive's, or no key at all, which unpacking says
+	}
+	s := k.System
+	if len(w.opts.System) == 0 {
+		return failf(rpc.FailedPrecondition, "toolchain %q is the system's, and this worker gives actions none of its own tools: -system names the paths they may use", name)
+	}
+	if s.UserTemp && !w.opts.UserTemp {
+		return failf(rpc.FailedPrecondition, "toolchain %q wants the per-user temporary directories, which this worker gives only with -user-temp", name)
+	}
+	var roots []string
+	for _, r := range w.opts.System {
+		if real, err := filepath.EvalSymlinks(r); err == nil {
+			roots = append(roots, real)
+		}
+	}
+	for _, p := range append(append([]string(nil), s.Path...), s.Read...) {
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return failf(rpc.FailedPrecondition, "toolchain %q: this worker has no %s", name, p)
+		}
+		ok := false
+		for _, r := range roots {
+			ok = ok || real == r || strings.HasPrefix(real, strings.TrimSuffix(r, string(filepath.Separator))+string(filepath.Separator))
+		}
+		if !ok {
+			return failf(rpc.FailedPrecondition, "toolchain %q reads %s, which isn't in this worker's -system", name, p)
+		}
+	}
+	return nil
+}
+
+// toolchain returns the toolchain a key names as its actions get it
+// here: unpacked, and installed, from the archive the server has, the
+// first time; or this machine's own, when the worker allows it.
 func (w *Worker) toolchain(ctx context.Context, name, key string, archives []reapi.Archive) (*fetch.Toolchain, error) {
+	if err := w.allowed(name, key); err != nil {
+		return nil, err
+	}
 	w.unpack.Lock()
 	defer w.unpack.Unlock()
-	tc, err := w.fetcher.Unpacked(name, key, func() (*os.File, error) {
+	tc, err := w.fetcher.Unpacked(ctx, name, key, func() (*os.File, error) {
 		for _, a := range archives {
 			if a.Name != name {
 				continue

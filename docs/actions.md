@@ -55,7 +55,9 @@ says.
 `sandbox-exec` can't give an action a `/tmp` of its own, so there
 actions share the host's, which tests use for socket paths short
 enough for macOS, but not the sockets launchd and tmux keep in it
-(`ssh-agent`'s among them). A target
+(`ssh-agent`'s among them). A system toolchain adds the host paths it
+names, and with `user_temp` the per-user temporary directories, for the
+actions using it ([toolchains.md](toolchains.md)). A target
 tagged `requires-network` gets the network. Where there's no sandbox
 (Linux with unprivileged user namespaces turned off, say), `-sandbox=false`
 runs actions without it, and nothing they make is cached.

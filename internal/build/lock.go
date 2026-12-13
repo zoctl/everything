@@ -92,7 +92,7 @@ func (w *Workspace) readLock() hcl.Diagnostics {
 			diags = append(diags, ds...)
 		}
 		tc := w.Toolchains[b.Labels[0]]
-		if tc == nil || tc.Pinned || !tc.Allows(version) || diags.HasErrors() {
+		if tc == nil || tc.Pinned || tc.System || !tc.Allows(version) || diags.HasErrors() {
 			continue
 		}
 		if err := tc.Lock(version, sums); err != nil {

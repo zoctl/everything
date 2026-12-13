@@ -565,3 +565,73 @@ func TestGoProxy(t *testing.T) {
 		t.Errorf("with no server: %q, %v", dir, err)
 	}
 }
+
+// A system toolchain is the worker's own tools, and a worker gives an
+// action only the ones it was started with.
+func TestSystem(t *testing.T) {
+	r := start(t)
+	host := t.TempDir()
+	bin := filepath.Join(host, "sdk", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "tool"), []byte("#!/bin/sh\necho tool 1.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(host, "sdk2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(host, "sdk", "out")); err != nil {
+		t.Fatal(err)
+	}
+	r.worker(Options{Name: "w", Jobs: 1, System: []string{filepath.Join(host, "sdk")}})
+	key := func(k fetch.SystemKey) reapi.Action {
+		k.Probe = "tool --version"
+		return reapi.Action{Platform: reapi.Platform{
+			{Name: run.ToolchainProperty + "sdk", Value: k.String()},
+			{Name: run.ToolchainsProperty, Value: "sdk"},
+		}}
+	}
+	cmd := sh("tool > out.txt", "out.txt")
+	cmd.Env = []reapi.EnvVar{{Name: "PATH", Value: run.SystemPath}}
+	d := r.run(&reapi.Job{ID: "ok", Action: r.action(cmd, &reapi.Directory{}, key(fetch.SystemKey{Version: "tool 1.0", Path: []string{bin}}))})
+	res, err := reapi.UnmarshalActionResult(d.Result)
+	if err != nil || d.Status.Code != rpc.OK || res.ExitCode != 0 || len(res.OutputFiles) != 1 {
+		t.Fatalf("a system toolchain the worker has: %+v, %+v, %v", d.Status, res, err)
+	}
+	if b, err := r.store.Read(res.OutputFiles[0].Digest); err != nil || string(b) != "tool 1.0\n" {
+		t.Errorf("out.txt = %q, %v", b, err)
+	}
+	for _, tc := range []struct {
+		name string
+		key  fetch.SystemKey
+		want string
+	}{
+		{"another version", fetch.SystemKey{Version: "tool 2.0", Path: []string{bin}}, `this machine has "tool 1.0", not version "tool 2.0"`},
+		{"a path outside -system", fetch.SystemKey{Version: "tool 1.0", Path: []string{bin}, Read: []string{outside}}, "which isn't in this worker's -system"},
+		{"a link out of -system", fetch.SystemKey{Version: "tool 1.0", Path: []string{bin}, Read: []string{filepath.Join(host, "sdk", "out")}}, "which isn't in this worker's -system"},
+		{"a sibling of -system", fetch.SystemKey{Version: "tool 1.0", Path: []string{bin}, Read: []string{filepath.Join(host, "sdk2")}}, "which isn't in this worker's -system"},
+		{"a path it hasn't got", fetch.SystemKey{Version: "tool 1.0", Path: []string{filepath.Join(host, "sdk", "gone")}}, "this worker has no"},
+		{"the per-user directories", fetch.SystemKey{Version: "tool 1.0", Path: []string{bin}, UserTemp: true}, "only with -user-temp"},
+	} {
+		d := r.run(&reapi.Job{ID: tc.name, Action: r.action(cmd, &reapi.Directory{}, key(tc.key))})
+		if d.Status.Code != rpc.FailedPrecondition || !strings.Contains(d.Status.Message, tc.want) {
+			t.Errorf("%s: %+v, want %q", tc.name, d.Status, tc.want)
+		}
+	}
+}
+
+// Without -system a worker runs no system toolchain at all.
+func TestNoSystem(t *testing.T) {
+	r := start(t)
+	r.worker(Options{Name: "w", Jobs: 1})
+	a := reapi.Action{Platform: reapi.Platform{
+		{Name: run.ToolchainProperty + "sdk", Value: fetch.SystemKey{Version: "1", Probe: "echo 1"}.String()},
+		{Name: run.ToolchainsProperty, Value: "sdk"},
+	}}
+	d := r.run(&reapi.Job{ID: "none", Action: r.action(sh("true"), &reapi.Directory{}, a)})
+	if d.Status.Code != rpc.FailedPrecondition || !strings.Contains(d.Status.Message, "-system names the paths they may use") {
+		t.Errorf("a system toolchain on a worker without -system: %+v", d.Status)
+	}
+}

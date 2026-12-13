@@ -13,7 +13,9 @@ one before anything is made public. Only the latest release is fixed.
   it isn't there to hold a stranger's code. On macOS it's `sandbox-exec`
   refusing a list of paths, the host's `/tmp` is shared, a target tagged
   `requires-network` gets the network, and `-sandbox=false` turns it off
-  ([docs/actions.md](docs/actions.md)).
+  ([docs/actions.md](docs/actions.md)). A system toolchain in the
+  workspace's `everything.hcl` opens the host paths it names to its
+  actions; on a worker only those under `-system`.
 - Before actions run, everything downloads what the workspace names:
   toolchain archives, and Go modules with the host's `GOPROXY`. go checks
   the modules against `go.sum`. A toolchain sum the lock took from a

@@ -67,3 +67,83 @@ genrule "plain" {
 		t.Errorf("toolchains %v", got)
 	}
 }
+
+func TestSystemToolchains(t *testing.T) {
+	load := func(config string) (*Workspace, string) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ConfigFile), []byte(config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		w, diags := Load(dir)
+		return w, diags.Error()
+	}
+	w, errs := load(`
+toolchain "xcode" {
+  system    = true
+  version   = "Xcode 26.1"
+  path      = ["/Applications/Xcode.app/Contents/Developer/usr/bin"]
+  read      = ["/Applications/Xcode.app", "/Library/Preferences/com.apple.dt.Xcode.plist"]
+  env       = { DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer" }
+  caches    = ["CLANG_MODULE_CACHE_PATH"]
+  probe     = "xcodebuild -version | head -1"
+  user_temp = true
+}
+
+toolchain "rust" {
+  version = "1.90.0"
+  url     = "https://example.com/rust-${version}-${os}-${arch}.tar.xz"
+  strip   = "rust-${version}"
+  install = "./install.sh --prefix=$OUT_DIR --components=rustc,rust-std-${arch}"
+}
+`)
+	if errs != "no diagnostics" {
+		t.Fatal(errs)
+	}
+	x := w.Toolchains["xcode"]
+	if !x.System || x.Version != "Xcode 26.1" || x.URL != "" || !x.UserTemp || x.Probe != "xcodebuild -version | head -1" ||
+		strings.Join(x.Path, ",") != "/Applications/Xcode.app/Contents/Developer/usr/bin" || len(x.Read) != 2 ||
+		x.Env["DEVELOPER_DIR"] == "" || strings.Join(x.Caches, ",") != "CLANG_MODULE_CACHE_PATH" || x.Picks() {
+		t.Errorf("xcode toolchain = %+v", x)
+	}
+	r := w.Toolchains["rust"]
+	if r.System || r.Install != "./install.sh --prefix=$OUT_DIR --components=rustc,rust-std-"+runtime.GOARCH || strings.Join(r.Path, ",") != "bin" {
+		t.Errorf("rust toolchain = %+v", r)
+	}
+	other := "linux_amd64"
+	if Platform() == other {
+		other = "darwin_arm64"
+	}
+	if o, err := r.For(other); err != nil || !strings.HasSuffix(o.Install, "rust-std-"+strings.TrimPrefix(strings.TrimPrefix(other, "linux_"), "darwin_")) {
+		t.Errorf("rust for %s = %+v, %v", other, o, err)
+	}
+
+	for _, tc := range []struct{ name, block, want string }{
+		{"a url", `system = true
+  probe = "cc --version"
+  url = "https://example.com/x.tar.gz"`, "takes no url"},
+		{"an install", `system = true
+  probe = "cc --version"
+  install = "true"`, "takes no install"},
+		{"no probe", `system = true`, "needs a probe"},
+		{"an empty probe", `system = true
+  probe = ""`, "probe can't be empty"},
+		{"a relative path", `system = true
+  probe = "cc --version"
+  path = ["bin"]`, "isn't an absolute path"},
+		{"a path with ..", `system = true
+  probe = "cc --version"
+  read = ["/opt/x/../y"]`, "isn't an absolute path"},
+		{"read without system", `url = "https://example.com/x.tar.gz"
+  read = ["/opt"]`, "read is for a toolchain with system = true"},
+		{"user_temp without system", `url = "https://example.com/x.tar.gz"
+  user_temp = true`, "user_temp is for a toolchain with system = true"},
+	} {
+		if _, errs := load("toolchain \"x\" {\n  " + tc.block + "\n}\n"); !strings.Contains(errs, tc.want) {
+			t.Errorf("%s: %s, want %q", tc.name, errs, tc.want)
+		}
+	}
+	if _, errs := load("toolchain \"go\" {\n  system = true\n  probe = \"go version\"\n}\n"); !strings.Contains(errs, "can't be the system's") {
+		t.Errorf("a system go: %s", errs)
+	}
+}

@@ -332,7 +332,7 @@ is enough alone or names a user of the file.`)
 }
 
 func (a *app) worker(args []string) int {
-	fs := a.flags("worker", "[-j n] [-name name] [-platform k=v,...] [-sandbox=false] [-timeout d] [-dir dir] [-token-file file] [-ca file] [-cert file -key file] grpc://host:port", `Runs actions for an everything serve: it connects to the server, takes
+	fs := a.flags("worker", "[-j n] [-name name] [-platform k=v,...] [-sandbox=false] [-system paths] [-user-temp] [-timeout d] [-dir dir] [-token-file file] [-ca file] [-cert file -key file] grpc://host:port", `Runs actions for an everything serve: it connects to the server, takes
 the actions its platform fits, fetches their inputs and toolchains from
 the server's store, runs each in a sandbox as a build here would, and
 uploads what it made. It needs nothing installed but everything itself,
@@ -340,12 +340,15 @@ and reaches the server, not the other way round.
 
 A worker says it has OSFamily and ISA for this machine, and whatever
 -platform adds: an action asking for a property runs only on a worker
-having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
+having it with that value. A system toolchain's actions run only when
+-system gives the paths it names. The token is $EVERYTHING_REMOTE_TOKEN or
 -token-file: the server's own, or a user's with the worker role.`)
 	jobs := fs.Int("j", 0, "actions at once (default one per CPU)")
 	name := fs.String("name", "", "what the server's log calls it (default the host's name)")
 	platform := fs.String("platform", "", "more platform properties, like pool=big,gpu=true")
 	box := fs.Bool("sandbox", true, "run actions in the OS sandbox; without it the server caches nothing the worker makes")
+	system := fs.String("system", "", "the paths of this machine a system toolchain may name, comma separated, like /Applications/Xcode.app; without it actions using one are refused")
+	userTemp := fs.Bool("user-temp", false, "let a system toolchain that asks have the per-user temporary and cache directories, as Apple's tools need")
 	timeout := fs.Duration("timeout", 0, "the longest an action runs, like 30m (default no limit)")
 	dirFlag := fs.String("dir", "", "its cache of blobs, toolchains and modules (default the user cache directory's everything-worker)")
 	tokenFile := fs.String("token-file", "", "a file holding the server's token")
@@ -372,6 +375,16 @@ having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
 			return a.fail(fmt.Errorf("-platform takes name=value pairs, not %q", kv))
 		}
 		props[k] = v
+	}
+	var hostPaths []string
+	for _, p := range strings.Split(*system, ",") {
+		if p == "" {
+			continue
+		}
+		if !filepath.IsAbs(p) {
+			return a.fail(fmt.Errorf("-system takes absolute paths, not %q", p))
+		}
+		hostPaths = append(hostPaths, filepath.Clean(p))
 	}
 	token, err := remoteToken(*tokenFile, "")
 	if err != nil {
@@ -403,6 +416,7 @@ having it with that value. The token is $EVERYTHING_REMOTE_TOKEN or
 	logf := a.logger()
 	w, err := worker.New(client, worker.Options{
 		Name: *name, Dir: abs(a.cwd, dir), Jobs: *jobs, Platform: props, NoSandbox: !*box,
+		System: hostPaths, UserTemp: *userTemp,
 		Timeout: *timeout, Max: max, MaxAge: maxAge, Log: logf,
 	})
 	if err != nil {

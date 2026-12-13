@@ -136,10 +136,14 @@ func (s *Server) prepare(instance string, action reapi.Digest) (*execution, erro
 		if !ok {
 			continue
 		}
-		sum, _, _, _, err := fetch.ParseKey(prop.Value)
+		k, err := fetch.ParseKey(prop.Value)
 		if err != nil {
 			return nil, rpc.Errorf(rpc.InvalidArgument, "toolchain %q: %v", name, err)
 		}
+		if k.System != nil {
+			continue // the worker's own: there's no archive
+		}
+		sum := k.Sum
 		d, ok := s.store.Sized(sum)
 		if !ok {
 			return nil, rpc.Errorf(rpc.FailedPrecondition, "toolchain %q: its archive %s isn't in the store: upload it before running the action", name, sum)

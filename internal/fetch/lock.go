@@ -183,11 +183,11 @@ func (f *Fetcher) Lock(ctx context.Context, w *build.Workspace, upgrade bool) er
 	}
 	for _, n := range names {
 		tc := w.Toolchains[n]
-		if tc.Pinned {
+		if tc.Pinned || tc.System {
 			continue
 		}
 		if tc.SHA256 == "" {
-			if _, err := f.Toolchain(ctx, tc); err != nil {
+			if _, err := f.Sum(ctx, tc); err != nil {
 				return err
 			}
 		}

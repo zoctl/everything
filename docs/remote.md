@@ -98,6 +98,22 @@ say) it warns once and goes on. A worker that finds none, or finds
 files that aren't what `go.sum` says, runs `go mod download` with its
 own network and `GOPROXY` instead, and says so in its log.
 
+A toolchain with an `install` is installed on the worker, from the
+archive, the first time. A system toolchain is the worker's own tools,
+and a build file a client sends doesn't get to pick which of the
+worker's files those are: `-system` lists the paths, comma separated,
+that a system toolchain's `path` and `read` may name (each, or anything
+under it), and `-user-temp` allows `user_temp`. Without `-system` an
+action using one is refused. The worker runs the toolchain's `probe`
+(at most once a minute) and refuses an action whose key says another version than it printed,
+so a build whose machine has another Xcode than the worker fails
+rather than caching one's results as the other's: give the block a
+`version` both have to match.
+
+```
+everything worker -system /Applications/Xcode.app,/Library/Preferences/com.apple.dt.Xcode.plist -user-temp grpc://server:8980
+```
+
 `-j` is how many actions it runs at once, one per CPU by default.
 `-timeout` caps how long any action runs. `-sandbox=false` runs them
 without the sandbox, for a machine that has none; the server caches
@@ -295,7 +311,8 @@ reads:
 
 ```
 toolchains          go,protoc           the order they go on PATH
-toolchain:go        the archive's sha256, strip, path and caches
+toolchain:go        the archive's sha256, strip, path, caches and install
+toolchain:xcode     system: and what a system toolchain's block and probe say, as JSON
 network             true for a target tagged requires-network
 ```
 

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // system is all of the host a macOS sandbox can read, besides what Spec
@@ -32,6 +34,33 @@ func Env() []string {
 		return nil
 	}
 	return []string{"DEVELOPER_DIR=" + commandLineTools}
+}
+
+var (
+	userDirsOnce sync.Once
+	userDirs     []string
+)
+
+// UserDirs are the per-user temporary and cache directories macOS
+// gives every process, under /var/folders. Apple's tools find them
+// with confstr and write there whatever TMPDIR says (xcrun's cache,
+// SwiftPM's manifests, clang's modules), so an action running them
+// needs them writable. They're shared by everything the user runs.
+func UserDirs() []string {
+	userDirsOnce.Do(func() {
+		for _, name := range []string{"DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"} {
+			out, err := exec.Command("/usr/bin/getconf", name).Output()
+			dir := strings.TrimSpace(string(out))
+			if err != nil || !filepath.IsAbs(dir) {
+				continue
+			}
+			if real, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = real
+			}
+			userDirs = append(userDirs, filepath.Clean(dir))
+		}
+	})
+	return append([]string(nil), userDirs...)
 }
 
 // hidden are the parts of system that aren't the system's.

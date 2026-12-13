@@ -13,7 +13,9 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -48,9 +50,13 @@ type Fetcher struct {
 	// each toolchain's key without unpacking it here, and fetches no Go
 	// modules.
 	KeysOnly bool
+	// NoSandbox runs a toolchain's install and a system one's probe
+	// without the OS sandbox, as the actions are.
+	NoSandbox bool
 
 	mu       sync.Mutex
 	done     map[string]bool
+	probed   map[string]probed // what a system toolchain's probe printed, by its key without it
 	releases []goRelease
 	mods     map[string]*sync.Mutex // by marker, held while its Go modules are downloaded
 }
@@ -58,12 +64,17 @@ type Fetcher struct {
 // A Toolchain is a toolchain as actions get it.
 type Toolchain struct {
 	*build.Toolchain
-	Dir  string   // the unpacked archive
-	Root string   // the unpacked archive, after strip
+	Dir  string   // the unpacked archive, or what its install made; "" for the system's
+	Root string   // Dir, after strip
 	Dirs []string // what goes on PATH, absolute
+	// Readable are the host paths its actions read: Dir, or a system
+	// one's path and read.
+	Readable []string
 	// Key is what the cache key holds for it: everything about it that
 	// decides what its tools do.
 	Key string
+	// Probed is what a system one's probe printed here.
+	Probed string
 
 	cacheDir string
 }
@@ -95,30 +106,112 @@ func Key(sum, strip string, path, caches []string) string {
 	return fmt.Sprintf("sha256:%s strip:%s path:%s caches:%s", sum, strip, strings.Join(path, ":"), strings.Join(caches, ","))
 }
 
+// installPart is where a Key's install command starts: base64, as a
+// command has spaces of its own.
+const installPart = " install:"
+
+// InstallKey is Key for a toolchain whose archive install is run in.
+func InstallKey(sum, strip string, path, caches []string, install string) string {
+	key := Key(sum, strip, path, caches)
+	if install != "" {
+		key += installPart + base64.RawURLEncoding.EncodeToString([]byte(install))
+	}
+	return key
+}
+
+// systemPrefix starts the key of a system toolchain, which is the rest
+// as JSON: paths have spaces and a probe's output has lines.
+const systemPrefix = "system:"
+
+// A SystemKey is the key of a system toolchain: which one the machine
+// has, and what a worker needs to give its actions the same.
+type SystemKey struct {
+	Version  string            `json:"version"` // what Probe printed
+	Probe    string            `json:"probe"`
+	Path     []string          `json:"path,omitempty"`
+	Read     []string          `json:"read,omitempty"`
+	Env      map[string]string `json:"env,omitempty"` // what Probe runs with
+	Caches   []string          `json:"caches,omitempty"`
+	UserTemp bool              `json:"user_temp,omitempty"`
+}
+
+func (k SystemKey) String() string {
+	b, _ := json.Marshal(k)
+	return systemPrefix + string(b)
+}
+
+// KeyParts is a Key taken apart.
+type KeyParts struct {
+	Sum, Strip   string
+	Path, Caches []string
+	Install      string
+	// System is set for a system toolchain's key, and nothing else is.
+	System *SystemKey
+}
+
 // ParseKey takes a Key apart.
-func ParseKey(key string) (sum, strip string, path, caches []string, err error) {
+func ParseKey(key string) (*KeyParts, error) {
 	bad := fmt.Errorf("%q isn't a toolchain key", key)
+	if js, ok := strings.CutPrefix(key, systemPrefix); ok {
+		var k SystemKey
+		dec := json.NewDecoder(strings.NewReader(js))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&k); err != nil || dec.More() || k.Probe == "" || k.Version == "" {
+			return nil, bad
+		}
+		for _, p := range append(append([]string(nil), k.Path...), k.Read...) {
+			if !path.IsAbs(p) || path.Clean(p) != p || strings.ContainsRune(p, 0) {
+				return nil, bad
+			}
+		}
+		if !validCaches(k.Caches) {
+			return nil, bad
+		}
+		return &KeyParts{System: &k}, nil
+	}
 	rest, ok := strings.CutPrefix(key, "sha256:")
-	i, j, k := strings.Index(rest, " strip:"), strings.Index(rest, " path:"), strings.LastIndex(rest, " caches:")
-	if !ok || i < 0 || j < i || k < j {
-		return "", "", nil, nil, bad
+	k := &KeyParts{}
+	if n := strings.LastIndex(rest, installPart); n >= 0 {
+		b, err := base64.RawURLEncoding.DecodeString(rest[n+len(installPart):])
+		if err != nil || len(b) == 0 {
+			return nil, bad
+		}
+		k.Install, rest = string(b), rest[:n]
 	}
-	sum, strip = rest[:i], rest[i+len(" strip:"):j]
-	if b, err := hex.DecodeString(sum); err != nil || len(b) != sha256.Size {
-		return "", "", nil, nil, bad
+	i, j, c := strings.Index(rest, " strip:"), strings.Index(rest, " path:"), strings.LastIndex(rest, " caches:")
+	if !ok || i < 0 || j < i || c < j {
+		return nil, bad
 	}
-	if p := rest[j+len(" path:") : k]; p != "" {
-		path = strings.Split(p, ":")
+	k.Sum, k.Strip = rest[:i], rest[i+len(" strip:"):j]
+	if b, err := hex.DecodeString(k.Sum); err != nil || len(b) != sha256.Size {
+		return nil, bad
 	}
-	if c := rest[k+len(" caches:"):]; c != "" {
-		caches = strings.Split(c, ",")
+	if p := rest[j+len(" path:") : c]; p != "" {
+		k.Path = strings.Split(p, ":")
 	}
-	for _, p := range append([]string{strip}, path...) {
+	if cs := rest[c+len(" caches:"):]; cs != "" {
+		k.Caches = strings.Split(cs, ",")
+	}
+	for _, p := range append([]string{k.Strip}, k.Path...) {
 		if p != "" && p != "." && (strings.HasPrefix(p, "/") || !fs.ValidPath(p)) {
-			return "", "", nil, nil, bad
+			return nil, bad
 		}
 	}
-	return sum, strip, path, caches, nil
+	if !validCaches(k.Caches) {
+		return nil, bad
+	}
+	return k, nil
+}
+
+// validCaches says whether each of a key's caches can name a directory
+// under a toolchain's cache directory.
+func validCaches(caches []string) bool {
+	for _, c := range caches {
+		if c == "" || c == "." || c == ".." || strings.ContainsAny(c, "/\\=\x00") {
+			return false
+		}
+	}
+	return true
 }
 
 // Env returns the variables tc's actions get outside their cache key:
@@ -137,7 +230,9 @@ func (t *Tools) Env(tc *Toolchain) []string {
 // Use marks tc, its caches, and for go the module cache, used now, so gc
 // leaves them to an action that runs long after they were fetched.
 func (t *Tools) Use(tc *Toolchain) {
-	gc.Touch(tc.Dir, nil)
+	if tc.Dir != "" {
+		gc.Touch(tc.Dir, nil)
+	}
 	if len(tc.Caches) > 0 {
 		gc.Touch(tc.cacheDir, nil)
 	}
@@ -243,30 +338,52 @@ func (f *Fetcher) All(ctx context.Context, w *build.Workspace, g *graph.Graph, r
 	return tools, nil
 }
 
-// Toolchain fetches and unpacks tc's archive, once per cache. One
+// Toolchain returns tc as this machine's actions get it. An archive is
+// fetched and unpacked, and its install run, once per cache; one
 // without a sha256 for this platform yet, from its block or the lock, is
-// downloaded to find it, and tc keeps it for the lock.
+// downloaded to find it, and tc keeps it for the lock. A system one is
+// probed.
 func (f *Fetcher) Toolchain(ctx context.Context, tc *build.Toolchain) (*Toolchain, error) {
+	if tc.System {
+		return f.system(ctx, tc)
+	}
+	sum := tc.SHA256
+	// What install made outlives the archive it was made from.
+	if sum == "" || !exists(f.toolchainDir(tc, sum)) {
+		var err error
+		if sum, err = f.Sum(ctx, tc); err != nil {
+			return nil, err
+		}
+		if err := f.install(ctx, tc.Name, sum, tc.Strip, tc.Install); err != nil {
+			return nil, err
+		}
+	}
+	return f.unpacked(tc, sum)
+}
+
+// Sum fetches and unpacks tc's archive, without running its install,
+// and returns its sha256, which tc keeps for the lock when it had none.
+func (f *Fetcher) Sum(ctx context.Context, tc *build.Toolchain) (string, error) {
 	if tc.SHA256 == "" && tc.Pinned {
-		return nil, fmt.Errorf("toolchain %q has no sha256 for %s, this platform; add %s = \"...\" to its sha256", tc.Name, tc.Platform, tc.Platform)
+		return "", fmt.Errorf("toolchain %q has no sha256 for %s, this platform; add %s = \"...\" to its sha256", tc.Name, tc.Platform, tc.Platform)
 	}
 	if tc.URL == "" {
-		return nil, fmt.Errorf("toolchain %q has no version picked yet; everything lock picks one", tc.Name)
+		return "", fmt.Errorf("toolchain %q has no version picked yet; everything lock picks one", tc.Name)
 	}
 	sum := tc.SHA256
 	if sum == "" || !exists(filepath.Join(f.Dir, "toolchains", sum)) {
 		got, err := f.unpackURL(ctx, tc)
 		if err != nil {
-			return nil, fmt.Errorf("toolchain %q: %w", tc.Name, err)
+			return "", fmt.Errorf("toolchain %q: %w", tc.Name, err)
 		}
 		if sum == "" {
 			if err := tc.Lock(tc.Version, map[string]string{tc.Platform: got}); err != nil {
-				return nil, err
+				return "", err
 			}
 		}
 		sum = got
 	}
-	return f.unpacked(tc, sum)
+	return sum, nil
 }
 
 // keyOnly returns tc for platform without unpacking it: what its
@@ -276,6 +393,18 @@ func (f *Fetcher) keyOnly(ctx context.Context, tc *build.Toolchain, platform str
 	ptc, err := tc.For(platform)
 	if err != nil {
 		return nil, fmt.Errorf("toolchain %q: %w", tc.Name, err)
+	}
+	if ptc.System {
+		// Which one a worker has is for the worker to say: the key
+		// holds the version the block wants, or what this machine has
+		// when it's one of the action's kind.
+		switch {
+		case ptc.Version != "":
+			return &Toolchain{Toolchain: ptc, Key: systemKey(ptc, ptc.Version)}, nil
+		case platform == build.Platform():
+			return f.system(ctx, ptc)
+		}
+		return nil, fmt.Errorf("toolchain %q is the system's, and this machine can't say which one a %s worker has: give it a version, what its probe prints there", tc.Name, platform)
 	}
 	if ptc.SHA256 == "" {
 		if tc.Pinned {
@@ -292,7 +421,7 @@ func (f *Fetcher) keyOnly(ctx context.Context, tc *build.Toolchain, platform str
 			return nil, err
 		}
 	}
-	return &Toolchain{Toolchain: ptc, Key: Key(ptc.SHA256, ptc.Strip, ptc.Path, ptc.Caches)}, nil
+	return &Toolchain{Toolchain: ptc, Key: InstallKey(ptc.SHA256, ptc.Strip, ptc.Path, ptc.Caches, ptc.Install)}, nil
 }
 
 // Archive returns tc's archive as a file in the cache's archives/, with
@@ -332,11 +461,24 @@ func (f *Fetcher) Archive(ctx context.Context, tc *build.Toolchain) (string, str
 
 // Unpacked returns the toolchain a Key names as actions get it, from
 // the cache's toolchains/, unpacking archive, a file with that sha256,
-// when it isn't there yet. A nil archive only looks.
-func (f *Fetcher) Unpacked(name, key string, archive func() (*os.File, error)) (*Toolchain, error) {
-	sum, strip, path, caches, err := ParseKey(key)
+// and running its install when it isn't there yet. A nil archive only
+// looks. A system toolchain's key is checked against what this
+// machine's probe prints.
+func (f *Fetcher) Unpacked(ctx context.Context, name, key string, archive func() (*os.File, error)) (*Toolchain, error) {
+	k, err := ParseKey(key)
 	if err != nil {
 		return nil, err
+	}
+	if s := k.System; s != nil {
+		return f.system(ctx, &build.Toolchain{
+			Name: name, Platform: build.Platform(), System: true, Version: s.Version, Want: s.Version,
+			Probe: s.Probe, Path: s.Path, Read: s.Read, Env: s.Env, Caches: s.Caches, UserTemp: s.UserTemp,
+		})
+	}
+	sum, strip, path, caches := k.Sum, k.Strip, k.Path, k.Caches
+	tc := &build.Toolchain{Name: name, Strip: strip, Path: path, Caches: caches, Install: k.Install, SHA256: sum, Platform: build.Platform()}
+	if exists(f.toolchainDir(tc, sum)) {
+		return f.unpacked(tc, sum)
 	}
 	dir := filepath.Join(f.Dir, "toolchains", sum)
 	if !exists(dir) {
@@ -360,20 +502,39 @@ func (f *Fetcher) Unpacked(name, key string, archive func() (*os.File, error)) (
 			return nil, fmt.Errorf("toolchain %q: %w", name, err)
 		}
 	}
-	tc := &build.Toolchain{Name: name, Strip: strip, Path: path, Caches: caches, SHA256: sum, Platform: build.Platform()}
+	if k.Install != "" && archive == nil {
+		return nil, fmt.Errorf("toolchain %q isn't installed here", name)
+	}
+	if err := f.install(ctx, name, sum, strip, k.Install); err != nil {
+		return nil, err
+	}
 	return f.unpacked(tc, sum)
 }
 
-// unpacked returns tc as actions get it, from toolchains/<sum>.
+// toolchainDir is where tc's files are in the cache once its archive,
+// with the sha256 sum, is unpacked: toolchains/<sum>, or for one with
+// an install, a directory named for the archive and the command.
+func (f *Fetcher) toolchainDir(tc *build.Toolchain, sum string) string {
+	if tc.Install != "" {
+		sum = installID(sum, tc.Strip, tc.Install)
+	}
+	return filepath.Join(f.Dir, "toolchains", sum)
+}
+
+// unpacked returns tc as actions get it, from toolchainDir.
 func (f *Fetcher) unpacked(tc *build.Toolchain, sum string) (*Toolchain, error) {
-	dir := filepath.Join(f.Dir, "toolchains", sum)
+	dir, strip := f.toolchainDir(tc, sum), tc.Strip
+	if tc.Install != "" {
+		strip = "" // install ran under it
+	}
 	gc.Touch(dir, nil)
 	out := &Toolchain{
 		Toolchain: tc,
 		Dir:       dir,
-		Root:      filepath.Join(dir, filepath.FromSlash(tc.Strip)),
-		cacheDir:  filepath.Join(f.Dir, "caches", sum),
-		Key:       Key(sum, tc.Strip, tc.Path, tc.Caches),
+		Root:      filepath.Join(dir, filepath.FromSlash(strip)),
+		Readable:  []string{dir},
+		cacheDir:  filepath.Join(f.Dir, "caches", filepath.Base(dir)),
+		Key:       InstallKey(sum, tc.Strip, tc.Path, tc.Caches, tc.Install),
 	}
 	for _, p := range tc.Path {
 		out.Dirs = append(out.Dirs, filepath.Join(out.Root, filepath.FromSlash(p)))

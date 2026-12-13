@@ -34,6 +34,10 @@ const (
 // Network, network namespaces, as the same user. Its root is a tmpfs
 // with the system's directories read-only, s.Readable read-only,
 // s.Writable read-write, a fresh /tmp, /dev and /proc.
+// UserDirs is nothing here: only macOS has per-user directories tools
+// write to whatever TMPDIR says.
+func UserDirs() []string { return nil }
+
 // Env is what a command here needs in its environment besides its own:
 // nothing, as the system's compilers find their own headers.
 func Env() []string { return nil }

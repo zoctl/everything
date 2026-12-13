@@ -3,6 +3,7 @@ package build
 import (
 	"encoding/hex"
 	"fmt"
+	"path"
 	"runtime"
 	"strings"
 
@@ -20,6 +21,10 @@ import (
 // A block without sha256 takes its sums, and go's its version when the
 // block gives a constraint or none, from everything.hcl.lock; fetching
 // fills in what the lock doesn't have yet.
+//
+// One with install is what that command makes of the archive, once.
+// A system one is nothing fetched: tools the machine has, at the host
+// paths it names, with what its probe prints in the key.
 type Toolchain struct {
 	Name     string
 	Version  string            // "" until picked, for a go one with a constraint
@@ -30,6 +35,21 @@ type Toolchain struct {
 	Path     []string          // directories to put on PATH, after strip
 	Env      map[string]string // for the actions using it; part of their key
 	Caches   []string          // variables naming a directory kept between actions, outside the key
+	// Install is a command run once in the unpacked archive, after
+	// strip, that puts the toolchain in $OUT_DIR. Path is then under
+	// that.
+	Install string
+	// System is true for the machine's own tools. Path and Read are
+	// then absolute host paths, Read what its actions may read besides
+	// Path, Probe the command whose output says which one is
+	// installed, and Version what that has to be, "" for whatever it
+	// is here. UserTemp lets its actions write the per-user temporary
+	// and cache directories the OS gives every process, which Apple's
+	// tools use whatever TMPDIR says.
+	System   bool
+	Read     []string
+	Probe    string
+	UserTemp bool
 	Range    hcl.Range
 
 	// Want is the version as written: exact, or for go a constraint
@@ -62,7 +82,14 @@ var GoEnv = map[string]string{
 	"GOWORK":      "off",
 }
 
-var toolchainAttrs = map[string]bool{"version": true, "url": true, "sha256": true, "strip": true, "path": true, "env": true, "caches": true}
+var toolchainAttrs = map[string]bool{"version": true, "url": true, "sha256": true, "strip": true, "path": true, "env": true, "caches": true, "install": true, "system": true, "read": true, "probe": true, "user_temp": true}
+
+// systemOnly and fetchedOnly are the attributes only one of the two
+// kinds of toolchain takes.
+var (
+	systemOnly  = []string{"read", "probe", "user_temp"}
+	fetchedOnly = []string{"url", "sha256", "strip", "install"}
+)
 
 // readToolchain reads a toolchain block. One named go gets defaults:
 // the archive from go.dev for its version, GoEnv and GOCACHE kept.
@@ -84,11 +111,18 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 			diags = append(diags, unsupportedAttr(a, "A toolchain block"))
 		}
 	}
+	if a := b.Body.Attributes["system"]; a != nil {
+		var ds hcl.Diagnostics
+		tc.System, ds = evalBool(a, tc.ctx())
+		diags = append(diags, ds...)
+	}
+	diags = append(diags, tc.checkKind()...)
 	if a := b.Body.Attributes["version"]; a != nil {
 		var ds hcl.Diagnostics
 		tc.Want, ds = evalString(a, tc.ctx())
 		diags = append(diags, ds...)
-		if !ds.HasErrors() && isConstraint(tc.Want) {
+		// A system one's version is what its probe prints, any text.
+		if !ds.HasErrors() && !tc.System && isConstraint(tc.Want) {
 			if name != "go" {
 				diags = append(diags, errorAt(a.Expr.Range(), "Invalid version", "toolchain %q needs an exact version: only go's can be a constraint, picked from go.dev.", name))
 			} else if _, err := parseConstraints(tc.Want); err != nil {
@@ -97,7 +131,7 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 		}
 	}
 	// A go block with a url of its own and no version has nothing to pick.
-	tc.picks = name == "go" && (isConstraint(tc.Want) || tc.Want == "" && b.Body.Attributes["url"] == nil)
+	tc.picks = name == "go" && !tc.System && (isConstraint(tc.Want) || tc.Want == "" && b.Body.Attributes["url"] == nil)
 	if !tc.picks {
 		tc.Version = tc.Want
 	}
@@ -105,7 +139,7 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 		return tc, diags
 	}
 	diags = append(diags, tc.eval()...)
-	if tc.URL == "" && !tc.picks && !diags.HasErrors() {
+	if tc.URL == "" && !tc.picks && !tc.System && !diags.HasErrors() {
 		detail := "toolchain %q needs a url, which can use ${version}, ${os} and ${arch}."
 		if name == "go" {
 			detail = "toolchain %q needs a version, or a url."
@@ -113,6 +147,33 @@ func readToolchain(b *hclsyntax.Block) (*Toolchain, hcl.Diagnostics) {
 		diags = append(diags, errorAt(b.DefRange(), "Missing url", detail, name))
 	}
 	return tc, diags
+}
+
+// checkKind refuses what a system toolchain can't have and what only
+// one has.
+func (tc *Toolchain) checkKind() hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	attrs := tc.block.Body.Attributes
+	if !tc.System {
+		for _, n := range systemOnly {
+			if a := attrs[n]; a != nil {
+				diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "%s is for a toolchain with system = true: the machine's own tools, which nothing fetches.", n))
+			}
+		}
+		return diags
+	}
+	if tc.Name == "go" {
+		diags = append(diags, errorAt(attrs["system"].Expr.Range(), "Invalid toolchain", "toolchain \"go\" can't be the system's: its modules and its cache go by the archive it's fetched from."))
+	}
+	for _, n := range fetchedOnly {
+		if a := attrs[n]; a != nil {
+			diags = append(diags, errorAt(a.NameRange, "Unsupported argument", "A system toolchain is what the machine has, so it takes no %s: path, read, env, caches, probe, version and user_temp.", n))
+		}
+	}
+	if attrs["probe"] == nil {
+		diags = append(diags, errorAt(tc.block.DefRange(), "Missing probe", "A system toolchain needs a probe: a command whose output says which one is installed, like \"cc --version\". It's in the key of the actions using it."))
+	}
+	return diags
 }
 
 // isConstraint says whether a version is a constraint rather than one
@@ -226,9 +287,10 @@ func (tc *Toolchain) eval() hcl.Diagnostics {
 	var diags hcl.Diagnostics
 	ctx := tc.ctx()
 	tc.URL, tc.Strip, tc.Path, tc.Env, tc.Caches = "", "", nil, nil, nil
+	tc.Install, tc.Read, tc.Probe, tc.UserTemp = "", nil, "", false
 	set := map[string]bool{}
 	for _, a := range sortedAttrs(tc.block.Body) {
-		if a.Name == "version" || !toolchainAttrs[a.Name] {
+		if a.Name == "version" || a.Name == "system" || !toolchainAttrs[a.Name] {
 			continue
 		}
 		set[a.Name] = true
@@ -250,6 +312,12 @@ func (tc *Toolchain) eval() hcl.Diagnostics {
 			var ranges []hcl.Range
 			tc.Path, ranges, ds = evalStrings(a, ctx)
 			for i, p := range tc.Path {
+				if tc.System {
+					if !cleanAbs(p) {
+						ds = append(ds, errorAt(ranges[i], "Invalid path", "path: a system toolchain's are the machine's directories, and %q isn't an absolute path without . or .. in it.", p))
+					}
+					continue
+				}
 				if p == "." {
 					continue
 				}
@@ -257,6 +325,23 @@ func (tc *Toolchain) eval() hcl.Diagnostics {
 					ds = append(ds, errorAt(ranges[i], "Invalid path", "path: %v.", err))
 				}
 			}
+		case "read":
+			var ranges []hcl.Range
+			tc.Read, ranges, ds = evalStrings(a, ctx)
+			for i, p := range tc.Read {
+				if !cleanAbs(p) {
+					ds = append(ds, errorAt(ranges[i], "Invalid read", "read: %q isn't an absolute path without . or .. in it.", p))
+				}
+			}
+		case "probe":
+			tc.Probe, ds = evalString(a, ctx)
+			if tc.Probe == "" && !ds.HasErrors() {
+				ds = append(ds, errorAt(a.Expr.Range(), "Invalid probe", "probe can't be empty."))
+			}
+		case "user_temp":
+			tc.UserTemp, ds = evalBool(a, ctx)
+		case "install":
+			tc.Install, ds = evalString(a, ctx)
 		case "env":
 			tc.Env, ds = evalEnv(a, ctx)
 		case "caches":
@@ -290,11 +375,17 @@ func (tc *Toolchain) eval() hcl.Diagnostics {
 		}
 		tc.Env = env
 	}
-	if !set["path"] {
+	if !set["path"] && !tc.System {
 		tc.Path = []string{"bin"}
 	}
 	tc.SHA256 = tc.SHA256s[tc.Platform]
 	return diags
+}
+
+// cleanAbs says whether p is an absolute slash path with nothing to
+// clean: a host path a build file may name.
+func cleanAbs(p string) bool {
+	return path.IsAbs(p) && path.Clean(p) == p && !strings.ContainsRune(p, 0)
 }
 
 // Picks says whether tc's version is picked from go.dev for Want rather

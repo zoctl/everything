@@ -163,11 +163,13 @@ func (a *app) fetcher(dir string) *fetch.Fetcher {
 }
 
 func (a *app) fetch(args []string) int {
-	fs := a.flags("fetch", "patterns", `Fetches what the patterns' targets need from the network, which their
+	fs := a.flags("fetch", "[-sandbox=false] patterns", `Fetches what the patterns' targets need from the network, which their
 actions don't get: the toolchain archives they name, checked against
-their sha256, and the modules in their go_module targets' go.sum, with
-go mod download. build and test do it too; fetch lets the network go
-first, say before going offline.`)
+their sha256, with the install of those that have one run, and the
+modules in their go_module targets' go.sum, with go mod download. build
+and test do it too; fetch lets the network go first, say before going
+offline. A system toolchain is probed, and what that printed is shown.`)
+	box := fs.Bool("sandbox", true, "run a toolchain's install and a system one's probe in the OS sandbox")
 	pats, err := parse(fs, args)
 	if err != nil {
 		return flagExit(err)
@@ -191,7 +193,9 @@ first, say before going offline.`)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	defer a.autoGC(dir)
-	tools, err := a.fetcher(dir).All(ctx, w, g, roots)
+	f := a.fetcher(dir)
+	f.NoSandbox = !*box
+	tools, err := f.All(ctx, w, g, roots)
 	if err != nil {
 		return a.fail(err)
 	}
@@ -201,7 +205,13 @@ first, say before going offline.`)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		fmt.Fprintf(a.stdout, "%s %s\n", n, tools.Toolchains[n].Root)
+		tc := tools.Toolchains[n]
+		if tc.System {
+			// What its probe printed, on a line.
+			fmt.Fprintf(a.stdout, "%s system: %s\n", n, strings.Join(strings.Fields(tc.Probed), " "))
+			continue
+		}
+		fmt.Fprintf(a.stdout, "%s %s\n", n, tc.Root)
 	}
 	return 0
 }

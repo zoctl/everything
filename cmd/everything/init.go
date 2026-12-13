@@ -133,7 +133,10 @@ and each git repo's commit.`)
 	sort.Strings(names)
 	for _, n := range names {
 		v := w.Toolchains[n].Version
-		if v == "" {
+		switch {
+		case w.Toolchains[n].System:
+			v = "system" // whatever each machine's probe prints
+		case v == "":
 			v = "-"
 		}
 		fmt.Fprintf(a.stdout, "%s %s\n", n, v)
