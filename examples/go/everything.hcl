@@ -4,5 +4,5 @@
 # The Go its actions build with, from go.dev, whatever the machine has.
 # Its sums are in everything.hcl.lock.
 toolchain "go" {
-  version = "1.26.12"
+  version = "1.27.5"
 }

@@ -71,7 +71,7 @@ repo "shared" {
 }
 
 toolchain "go" {
-  version = "~> 1.26.0"        # the newest 1.26.x; sums in the lock
+  version = "~> 1.27.0"        # the newest 1.27.x; sums in the lock
 }
 
 toolchain "node" {
@@ -132,10 +132,10 @@ one exact version.
 
 ```hcl
 toolchain "go" {
-  version = "1.26.12"
+  version = "1.27.5"
   sha256 = {
-    darwin_arm64 = "8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d"
-    linux_amd64  = "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"
+    darwin_arm64 = "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
+    linux_amd64  = "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
   }
 }
 ```
