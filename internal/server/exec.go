@@ -403,7 +403,7 @@ func (s *Server) work(st *rpc.ServerStream) error {
 		if err != nil {
 			return nil
 		}
-		job := &reapi.Job{ID: e.name, Action: e.action, Archives: e.archives}
+		job := &reapi.Job{ID: e.name, Action: e.action, Archives: e.archives, Instance: e.instance}
 		if err := st.Send(job.Marshal()); err != nil {
 			s.lost(e, w, err)
 			return err

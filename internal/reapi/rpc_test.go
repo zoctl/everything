@@ -121,9 +121,13 @@ func TestRPCMessages(t *testing.T) {
 	if got, err := UnmarshalHello(h.Marshal()); err != nil || !reflect.DeepEqual(got, h) {
 		t.Errorf("Hello = %+v, %v", got, err)
 	}
-	j := &Job{ID: "operations/1", Action: d1, Archives: []Archive{{Name: "go", Digest: d2}}}
-	if got, err := UnmarshalJob(j.Marshal()); err != nil || !reflect.DeepEqual(got, j) {
-		t.Errorf("Job = %+v, %v", got, err)
+	for _, j := range []*Job{
+		{ID: "operations/1", Action: d1, Archives: []Archive{{Name: "go", Digest: d2}}},
+		{ID: "operations/2", Action: d1, Instance: "team/a"},
+	} {
+		if got, err := UnmarshalJob(j.Marshal()); err != nil || !reflect.DeepEqual(got, j) {
+			t.Errorf("Job = %+v, %v", got, err)
+		}
 	}
 	for _, d := range []*Done{
 		{ID: "operations/1", Result: res, Message: "note"},

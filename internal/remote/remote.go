@@ -46,6 +46,12 @@ func Dial(target string, o rpc.Options) (*Client, error) {
 // Close drops the client's idle connections.
 func (c *Client) Close() { c.c.Close() }
 
+// Instance returns a Client for another of the server's instances over
+// the same connection. Closing either closes both.
+func (c *Client) Instance(name string) *Client {
+	return &Client{c: c.c, instance: strings.Trim(name, "/")}
+}
+
 // RPC is the connection, for calls that aren't the API's.
 func (c *Client) RPC() *rpc.Client { return c.c }
 
@@ -89,6 +95,10 @@ const (
 	// chunk is a piece of a ByteStream write.
 	chunk = 1 << 20
 )
+
+// retryWait is how long Execute waits before it picks up a call that
+// broke off, and that much longer after each break in a row.
+var retryWait = 500 * time.Millisecond
 
 // unique returns ds without repeats and without the empty blob, which
 // nobody needs sent.
@@ -383,7 +393,7 @@ func (c *Client) Execute(ctx context.Context, action reapi.Digest) (*reapi.Actio
 		select {
 		case <-ctx.Done():
 			return nil, "", ctx.Err()
-		case <-time.After(time.Duration(breaks) * 500 * time.Millisecond):
+		case <-time.After(time.Duration(breaks) * retryWait):
 		}
 	}
 }

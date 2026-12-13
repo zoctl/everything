@@ -162,8 +162,14 @@ func (r *rig) buildWith(dir, cache string, execute, boxed bool, patterns ...stri
 		NoSandbox: !boxed,
 		Remote:    r.client,
 		Execute:   execute,
-		Warn:      func(format string, args ...any) { r.t.Errorf("warning: "+format, args...) },
-		Report:    func(ev run.Event) { res.events[ev.Label.String()] = ev },
+		Warn: func(format string, args ...any) {
+			if r.warn != nil {
+				r.warn(format, args...)
+				return
+			}
+			r.t.Errorf("warning: "+format, args...)
+		},
+		Report: func(ev run.Event) { res.events[ev.Label.String()] = ev },
 	})
 	return res
 }

@@ -19,6 +19,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -51,6 +52,7 @@ type Fetcher struct {
 	mu       sync.Mutex
 	done     map[string]bool
 	releases []goRelease
+	mods     map[string]*sync.Mutex // by marker, held while its Go modules are downloaded
 }
 
 // A Toolchain is a toolchain as actions get it.
@@ -682,7 +684,22 @@ func RemoveAll(dir string) error { return gc.RemoveAll(dir) }
 // each against go.sum, so what actions build from is what go.sum says.
 // It's done once per go.mod and go.sum.
 func (f *Fetcher) GoModules(ctx context.Context, tc *Toolchain, modCache, dir string) error {
-	mod, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	return f.GoModulesFrom(ctx, tc, modCache, dir, nil)
+}
+
+// A GoProxy returns a directory laid out as a module proxy, what go
+// reads through a file:// GOPROXY, holding what a go.mod and its go.sum
+// need, and a func to call once go has read it. It returns "" when
+// there's none.
+type GoProxy func(ctx context.Context, mod, sum []byte) (dir string, done func(), err error)
+
+// GoModulesFrom is GoModules on a machine that may be handed the
+// modules: go downloads them from proxy's directory with no network and
+// no checksum database, go.sum being the check. Without a directory, or
+// when go can't get everything from it, the network it is.
+func (f *Fetcher) GoModulesFrom(ctx context.Context, tc *Toolchain, modCache, dir string, proxy GoProxy) error {
+	gomod := filepath.Join(dir, "go.mod")
+	mod, err := os.ReadFile(gomod)
 	if err != nil {
 		return err
 	}
@@ -697,22 +714,49 @@ func (f *Fetcher) GoModules(ctx context.Context, tc *Toolchain, modCache, dir st
 	fmt.Fprintf(h, "%s\x00%d\x00%s\x00%s", tc.SHA256, len(mod), mod, sum)
 	marker := filepath.Join(modCache, ".everything", hex.EncodeToString(h.Sum(nil)))
 	defer gc.Touch(filepath.Dir(marker), nil) // the module cache's last use
+	if f.fetched(marker) {
+		return nil
+	}
+	// One download of a go.mod's modules at a time: the actions that
+	// start together want the same ones.
 	f.mu.Lock()
-	seen := f.done[marker]
+	if f.mods == nil {
+		f.mods = map[string]*sync.Mutex{}
+	}
+	one := f.mods[marker]
+	if one == nil {
+		one = &sync.Mutex{}
+		f.mods[marker] = one
+	}
 	f.mu.Unlock()
-	if seen {
+	one.Lock()
+	defer one.Unlock()
+	if f.fetched(marker) {
 		return nil
 	}
-	if _, err := os.Stat(marker); err == nil {
-		return nil
+	handed := false
+	if proxy != nil {
+		from, done, err := proxy(ctx, mod, sum)
+		switch {
+		case err != nil:
+			f.log("go modules for %s aren't to be had from the cache: %v", gomod, err)
+		case from != "":
+			f.log("go modules for %s from the cache", gomod)
+			err = goModDownload(ctx, tc, dir, goProxyEnv(os.Environ(), modCache, from))
+			if err != nil {
+				f.log("go modules for %s: the cache doesn't have them all: %v", gomod, err)
+			}
+			handed = err == nil
+		}
+		if done != nil {
+			done()
+		}
 	}
-	f.log("fetch go modules for %s", filepath.Join(dir, "go.mod"))
-	cmd := exec.CommandContext(ctx, filepath.Join(tc.Root, "bin", "go"), "mod", "download")
-	cmd.Dir = dir
-	cmd.Env = goFetchEnv(os.Environ(), modCache)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("go mod download: %w\n%s", err, out)
+	if !handed {
+		f.log("fetch go modules for %s", gomod)
+		if err := goModDownload(ctx, tc, dir, goFetchEnv(os.Environ(), modCache)); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
 		return err
@@ -727,6 +771,65 @@ func (f *Fetcher) GoModules(ctx context.Context, tc *Toolchain, modCache, dir st
 	f.done[marker] = true
 	f.mu.Unlock()
 	return nil
+}
+
+// fetched reports whether a module download left marker.
+func (f *Fetcher) fetched(marker string) bool {
+	f.mu.Lock()
+	seen := f.done[marker]
+	f.mu.Unlock()
+	if seen {
+		return true
+	}
+	_, err := os.Stat(marker)
+	return err == nil
+}
+
+func goModDownload(ctx context.Context, tc *Toolchain, dir string, env []string) error {
+	cmd := exec.CommandContext(ctx, filepath.Join(tc.Root, "bin", "go"), "mod", "download")
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("go mod download: %w\n%s", err, out)
+	}
+	return nil
+}
+
+// GoModuleFiles downloads what the go.mod in dir needs once more, from
+// modCache, which has it, into the empty module cache stage. It returns
+// stage's download directory holding only what go asked a proxy for:
+// the directory another machine needs as its proxy for that go.mod,
+// worked out by the go that will read it.
+func (f *Fetcher) GoModuleFiles(ctx context.Context, tc *Toolchain, modCache, dir, stage string) (string, error) {
+	from := filepath.Join(modCache, "cache", "download")
+	if err := goModDownload(ctx, tc, dir, goProxyEnv(os.Environ(), stage, from)); err != nil {
+		return "", err
+	}
+	files := filepath.Join(stage, "cache", "download")
+	if err := os.MkdirAll(files, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.RemoveAll(filepath.Join(files, "sumdb")); err != nil {
+		return "", err
+	}
+	err := filepath.WalkDir(files, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || goProxyFile(d.Name()) {
+			return err
+		}
+		return os.Remove(p) // go's locks and its own sums
+	})
+	return files, err
+}
+
+// goProxyFile reports whether a file of a module cache's download
+// directory is one a proxy serves.
+func goProxyFile(name string) bool {
+	switch filepath.Ext(name) {
+	case ".info", ".mod", ".zip":
+		return true
+	}
+	return false
 }
 
 // goFetchEnv is the host's environment for go mod download, minus what
@@ -746,5 +849,25 @@ func goFetchEnv(host []string, modCache string) []string {
 		"GOFLAGS=-modcacherw",
 		"GOTOOLCHAIN=local",
 		"GOWORK=off",
+	)
+}
+
+// goProxyEnv is goFetchEnv for a download from the proxy directory
+// proxy and nowhere else: no network, no checksum database, and none of
+// the host's settings that send go around a proxy.
+func goProxyEnv(host []string, modCache, proxy string) []string {
+	var env []string
+	for _, kv := range goFetchEnv(host, modCache) {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "GOPROXY", "GOSUMDB", "GONOSUMDB", "GONOSUMCHECK", "GONOPROXY", "GOPRIVATE", "GOINSECURE", "GOVCS", "GOAUTH", "GOENV":
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"GOPROXY="+(&url.URL{Scheme: "file", Path: filepath.ToSlash(proxy)}).String(),
+		"GOSUMDB=off",
+		"GOENV=off", // what go env -w set, GOPRIVATE among it
 	)
 }

@@ -35,7 +35,8 @@ One named `go` needs nothing else: its `url` is go.dev's, `strip` is
 VCS stamping (`GOFLAGS=-mod=readonly -buildvcs=false`). The modules in
 each `go_module`'s `go.sum` are downloaded before any action runs, with
 the network and the host's `GOPROXY`, into a module cache actions can
-only read; `go` checks them against `go.sum`. Its `version` can be a
+only read; `go` checks them against `go.sum`. A worker gets them from
+the server instead ([remote.md](remote.md)). Its `version` can be a
 constraint, as in `required_version`, or left out for the newest: the
 newest stable release it allows is picked from go.dev. Every other
 toolchain takes one exact version.

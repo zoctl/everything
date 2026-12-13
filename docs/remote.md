@@ -48,9 +48,10 @@ A failed action's output comes back as it would from here. The server is
 the cache too, so `-remote-cache` isn't needed with it, and naming two
 different servers is an error.
 
-A build whose actions all run on workers unpacks no toolchain and needs
-no sandbox on the machine it starts on. Two kinds of target stay here:
-one tagged `local`, and one with no `cmd`, which runs nothing.
+A build whose actions all run on workers needs no sandbox on the machine
+it starts on, and unpacks no toolchain but go, and that only to get Go
+modules the server doesn't have yet (below). Two kinds of target stay
+here: one tagged `local`, and one with no `cmd`, which runs nothing.
 
 ```hcl
 genrule "sign" {
@@ -76,10 +77,26 @@ everything worker -j 8 -platform pool=big grpc://server:8980
 A worker needs nothing installed but `everything`. It fetches inputs and
 toolchain archives from the server, unpacks the toolchains once, and
 runs each action in the same sandbox a local build uses. It connects to
-the server, not the other way round, so it can sit behind NAT. Go
-modules are the one thing it gets from the network itself: `go mod
-download` for each `go.mod` among an action's inputs, with the worker's
-`GOPROXY`, checked against `go.sum`.
+the server, not the other way round, so it can sit behind NAT.
+
+Go modules come from the server too. Before the first action with a
+`go.mod` goes to a worker, the build asks the server for the modules of
+that `go.mod` and its `go.sum`. When it has none, the build downloads
+them here, as a local build does, and leaves each module's `.info`,
+`.mod` and `.zip` on the server. The worker runs `go mod download` from
+those files, with no network and no checksum database, and `go` checks
+them against `go.sum` as it checks what a proxy sends. So a worker needs
+no way out, and a private module needs its credentials on the machine
+that builds, not on every worker.
+
+The modules are a result in the action cache that no action made, under
+a key made of the `go.mod`, the `go.sum` and the go toolchain. Each
+instance name has its own, and leaving them takes the `write` role, as
+any result does. The build needs go for its own machine only when the
+server doesn't have them, and when it can't get them (no network here,
+say) it warns once and goes on. A worker that finds none, or finds
+files that aren't what `go.sum` says, runs `go mod download` with its
+own network and `GOPROXY` instead, and says so in its log.
 
 `-j` is how many actions it runs at once, one per CPU by default.
 `-timeout` caps how long any action runs. `-sandbox=false` runs them
@@ -283,7 +300,9 @@ network             true for a target tagged requires-network
 ```
 
 `serve` hands actions to its workers over a stream of its own,
-`/everything.Workers/Work`, which isn't part of the API.
+`/everything.Workers/Work`, which isn't part of the API. A job on it
+names the action's instance, which is where the worker looks for the Go
+modules.
 
 A call that isn't let in ends `UNAUTHENTICATED`, whatever it asked for,
 and one whose user lacks the role `PERMISSION_DENIED`. `GetCapabilities`

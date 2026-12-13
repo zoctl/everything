@@ -179,6 +179,15 @@ func Run(ctx context.Context, w *build.Workspace, g *graph.Graph, roots []label.
 		upload:   opts.Remote != nil && !opts.NoUpload && !opts.NoSandbox,
 		warn:     opts.Warn,
 		archives: map[string]archive{},
+		mods:     map[string]*sent{},
+		staged:   map[string]*sent{},
+	}
+	r.goHere = func() (*fetch.Toolchain, error) {
+		tc := w.Toolchains["go"]
+		if tc == nil {
+			return nil, fmt.Errorf("there's no toolchain %q", "go")
+		}
+		return f.Toolchain(ctx, tc)
 	}
 	if f.KeysOnly {
 		r.unpack = func() (*fetch.Tools, error) {
@@ -279,8 +288,16 @@ type runner struct {
 	mu       sync.Mutex
 	sources  map[string]File // by absolute path, Path unset
 	archives map[string]archive
-	sending  sync.Mutex // held while an archive is fetched and uploaded
+	sending  sync.Mutex       // held while an archive is fetched and uploaded
+	fetching sync.Mutex       // held while toolchains are unpacked here
+	mods     map[string]*sent // by a go.mod's directory and a go toolchain's key
+	staged   map[string]*sent // by a go.mod's directory
 	warned   bool
+
+	// goHere unpacks the go toolchain for this machine, whatever the
+	// actions' platforms are: it downloads the modules a build leaves
+	// on the server for its workers.
+	goHere func() (*fetch.Toolchain, error)
 
 	// here is tools unpacked on this machine, with the Go modules
 	// downloaded: from the start without a remote server, else from
@@ -295,6 +312,8 @@ type runner struct {
 func (r *runner) unpacked() (*fetch.Tools, error) {
 	r.hereOnce.Do(func() {
 		if r.here == nil {
+			r.fetching.Lock()
+			defer r.fetching.Unlock()
 			r.here, r.hereErr = r.unpack()
 		}
 	})
@@ -480,6 +499,7 @@ func (r *runner) remoteRun(ctx context.Context, n *node, key reapi.Digest, blobs
 			return nil, nil, err
 		}
 	}
+	r.goModules(ctx, n)
 	res, msg, err := r.remote.Execute(ctx, key)
 	if err != nil {
 		return nil, []byte(msg), err

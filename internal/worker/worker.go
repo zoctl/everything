@@ -318,15 +318,17 @@ func (w *Worker) execute(ctx context.Context, job *reapi.Job) (*reapi.ActionResu
 	}
 	if goTC := j.Tools.Toolchains["go"]; goTC != nil {
 		// The modules each go.mod among the inputs needs, as a build
-		// here fetches them before its actions run.
+		// here fetches them before its actions run: from what the
+		// client left in the CAS, or else the network.
 		j.Tools.GoModCache = filepath.Join(w.opts.Dir, "gomod")
+		proxy := w.goProxy(job.Instance, props[run.ToolchainProperty+"go"])
 		j.Prepare = func(root string) error {
 			for _, f := range files {
 				if path.Base(f.Path) != "go.mod" {
 					continue
 				}
 				dir := filepath.Join(root, filepath.FromSlash(path.Dir(f.Path)))
-				if err := w.fetcher.GoModules(ctx, goTC, j.Tools.GoModCache, dir); err != nil {
+				if err := w.fetcher.GoModulesFrom(ctx, goTC, j.Tools.GoModCache, dir, proxy); err != nil {
 					return failf(rpc.FailedPrecondition, "%s: %v", f.Path, err)
 				}
 			}
@@ -445,6 +447,74 @@ func (w *Worker) inputs(ctx context.Context, root reapi.Digest) ([]run.File, []s
 
 func validName(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
+}
+
+// goProxy returns where go finds the modules of a go.mod without the
+// network: the files a client left in the instance's action cache
+// under run.ModulesKey, for the go toolchain with the key toolchain,
+// fetched from the CAS and laid out as a module proxy's. go checks what it reads there against go.sum, as it does
+// what a proxy on the network sends.
+func (w *Worker) goProxy(instance, toolchain string) fetch.GoProxy {
+	return func(ctx context.Context, mod, sum []byte) (string, func(), error) {
+		res, err := w.client.Instance(instance).ActionResult(ctx, run.ModulesKey(toolchain, mod, sum))
+		if err != nil || res == nil {
+			return "", nil, err
+		}
+		var tree reapi.Digest
+		for _, d := range res.OutputDirectories {
+			if d.Path == run.ModulesPath {
+				tree = d.Tree
+			}
+		}
+		if tree.Hash == "" {
+			return "", nil, nil
+		}
+		if err := w.client.Download(ctx, w.store, []reapi.Digest{tree}); err != nil {
+			return "", nil, err
+		}
+		all, err := run.TreeFiles(w.store, tree)
+		if err != nil {
+			return "", nil, err
+		}
+		var files []run.File
+		var blobs []reapi.Digest
+		for _, f := range all {
+			if f.Link != "" {
+				continue // a proxy has none
+			}
+			for _, name := range strings.Split(f.Path, "/") {
+				if !validName(name) {
+					return "", nil, fmt.Errorf("they have a file named %q", f.Path)
+				}
+			}
+			files = append(files, f)
+			blobs = append(blobs, f.Digest)
+		}
+		if err := w.client.Download(ctx, w.store, blobs); err != nil {
+			return "", nil, err
+		}
+		tmp := filepath.Join(w.opts.Dir, "tmp")
+		if err := os.MkdirAll(tmp, 0o755); err != nil {
+			return "", nil, err
+		}
+		dir, err := os.MkdirTemp(tmp, "goproxy")
+		if err != nil {
+			return "", nil, err
+		}
+		done := func() { gc.RemoveAll(dir) }
+		for _, f := range files {
+			dst := filepath.Join(dir, filepath.FromSlash(f.Path))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				done()
+				return "", nil, err
+			}
+			if err := w.store.Link(f.Digest, dst, false); err != nil {
+				done()
+				return "", nil, err
+			}
+		}
+		return dir, done, nil
+	}
 }
 
 // toolchain returns the toolchain a key names, unpacked here, fetching

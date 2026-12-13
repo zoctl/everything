@@ -31,6 +31,10 @@ type rig struct {
 	local  *cas.Store // the client's
 	client *remote.Client
 	logs   *logger
+	// workers hears what the rig's workers log.
+	workers *logger
+	// warn hears a build's warnings, which fail the test without it.
+	warn func(format string, args ...any)
 }
 
 type logger struct {
@@ -71,7 +75,7 @@ func start(t *testing.T, opts server.Options, token string) *rig {
 	if err != nil {
 		t.Skipf("can't listen: %v", err)
 	}
-	r := &rig{t: t, server: store(t), local: store(t), logs: &logger{}}
+	r := &rig{t: t, server: store(t), local: store(t), logs: &logger{}, workers: &logger{}}
 	opts.Log = r.logs.logf
 	if token != "" {
 		policy := auth.Policy{}
@@ -112,7 +116,7 @@ func (r *rig) dial(token string) *remote.Client {
 func (r *rig) worker(n int, boxed bool, platform map[string]string) context.CancelFunc {
 	r.t.Helper()
 	dir := r.t.TempDir()
-	w, err := worker.New(r.dial(""), worker.Options{Name: "w", Dir: dir, Jobs: n, NoSandbox: !boxed, Platform: platform})
+	w, err := worker.New(r.dial(""), worker.Options{Name: "w", Dir: dir, Jobs: n, NoSandbox: !boxed, Platform: platform, Log: r.workers.logf})
 	if err != nil {
 		r.t.Fatal(err)
 	}

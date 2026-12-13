@@ -52,12 +52,14 @@ type Archive struct {
 	Digest Digest
 }
 
-// A Job is an action for a worker: its digest, and the archives of the
-// toolchains it names that the CAS holds.
+// A Job is an action for a worker: its digest, the archives of the
+// toolchains it names that the CAS holds, and the instance it was sent
+// to, whose action cache has what a client left for the worker.
 type Job struct {
 	ID       string
 	Action   Digest
 	Archives []Archive
+	Instance string
 }
 
 func (j *Job) Marshal() []byte {
@@ -70,6 +72,7 @@ func (j *Job) Marshal() []byte {
 		ae.digest(2, a.Digest)
 		e.msg(3, ae)
 	}
+	e.str(4, j.Instance)
 	return e
 }
 
@@ -95,6 +98,8 @@ func UnmarshalJob(b []byte) (*Job, error) {
 				return err
 			})
 			j.Archives = append(j.Archives, a)
+		case 4:
+			j.Instance = string(data)
 		}
 		return err
 	})
