@@ -91,13 +91,47 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 			return nil, nil, err
 		}
 	}
+	// A link's target is checked as it reads, and a chain of links can
+	// lead where no one of them reads as going. So nothing goes under
+	// one: no tree has a link and a directory by the same name.
+	links := map[string]bool{}
+	for _, f := range j.Files {
+		if f.Link != "" {
+			links[path.Clean(f.Path)] = true
+		}
+	}
+	clear := func(p string, self bool) error {
+		if len(links) == 0 {
+			return nil
+		}
+		at := path.Clean(p)
+		p = at
+		if !self {
+			p = path.Dir(p)
+		}
+		for ; p != "." && p != "/"; p = path.Dir(p) {
+			if links[p] {
+				return fmt.Errorf("%s is under the symlink %s", at, p)
+			}
+		}
+		return nil
+	}
+	// Files come sorted, so one directory's are together: it's made
+	// once, not looked at for each of them.
+	made := ""
 	for _, f := range j.Files {
 		dst, err := inside(root, f.Path)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := clear(f.Path, false); err != nil {
 			return nil, nil, err
+		}
+		if dir := filepath.Dir(dst); dir != made {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, nil, err
+			}
+			made = dir
 		}
 		if f.Link != "" {
 			if err := CheckLink(f.Path, f.Link); err != nil {
@@ -117,12 +151,18 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := clear(cmd.WorkingDirectory, true); err != nil {
+		return nil, nil, err
+	}
 	if err := os.MkdirAll(wd, 0o755); err != nil {
 		return nil, nil, err
 	}
 	for _, d := range j.Dirs {
 		p, err := inside(root, d)
 		if err != nil {
+			return nil, nil, err
+		}
+		if err := clear(d, true); err != nil {
 			return nil, nil, err
 		}
 		if err := os.MkdirAll(p, 0o755); err != nil {
@@ -139,6 +179,9 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 		p, err := inside(wd, o)
 		if err != nil || !within(root, p) {
 			return nil, nil, fmt.Errorf("output %s is outside the input root", o)
+		}
+		if err := clear(path.Join(cmd.WorkingDirectory, o), false); err != nil {
+			return nil, nil, err
 		}
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return nil, nil, err
@@ -227,8 +270,25 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 	if res.ExitCode != 0 {
 		return res, all.Bytes(), nil
 	}
+	// An output is read where the action left it, and only there: one
+	// under a link it made out of the input root is a file the sandbox
+	// kept from it, which reading here would hand over.
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, all.Bytes(), err
+	}
 	for _, o := range outputs {
 		p := filepath.Join(wd, filepath.FromSlash(o))
+		parent, err := filepath.EvalSymlinks(filepath.Dir(p))
+		switch {
+		case os.IsNotExist(err):
+			continue
+		case err != nil:
+			return nil, all.Bytes(), err
+		case !within(realRoot, parent):
+			return nil, all.Bytes(), fmt.Errorf("output %s is under a link out of the input root", o)
+		}
+		p = filepath.Join(parent, filepath.Base(p))
 		fi, err := os.Lstat(p)
 		switch {
 		case os.IsNotExist(err):
@@ -242,13 +302,13 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 			}
 			res.OutputFiles = append(res.OutputFiles, reapi.OutputFile{Path: o, Digest: d, Executable: fi.Mode()&0o111 != 0})
 		case fi.IsDir():
-			d, err := l.storeTree(p, fromRoot(root, p))
+			d, err := l.storeTree(p, fromRoot(realRoot, p))
 			if err != nil {
 				return nil, all.Bytes(), fmt.Errorf("%s: %w", o, err)
 			}
 			res.OutputDirectories = append(res.OutputDirectories, reapi.OutputDirectory{Path: o, Tree: d})
 		case fi.Mode()&os.ModeSymlink != 0:
-			target, err := readLink(p, fromRoot(root, p))
+			target, err := readLink(p, fromRoot(realRoot, p))
 			if err != nil {
 				return nil, all.Bytes(), err
 			}
@@ -361,12 +421,12 @@ func TreeFiles(s *cas.Store, d reapi.Digest) ([]File, error) {
 		return nil, err
 	}
 	var out []File
-	tree.Walk(func(p string, n reapi.FileNode) {
+	err = tree.Walk(func(p string, n reapi.FileNode) {
 		out = append(out, File{Path: p, Digest: n.Digest, Executable: n.Executable})
 	}, func(p string, n reapi.SymlinkNode) {
 		out = append(out, File{Path: p, Link: n.Target})
 	})
-	return out, nil
+	return out, err
 }
 
 // inside returns the slash path p under dir, which it mustn't leave.

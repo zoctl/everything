@@ -371,6 +371,28 @@ func TestActionCache(t *testing.T) {
 	if err != nil || got == nil || len(got.OutputFiles) != 2 || got.OutputFiles[0] != res.OutputFiles[0] || len(got.OutputDirectories) != 1 {
 		t.Errorf("the result = %+v, %v", got, err)
 	}
+	// A tree with one directory under two names, forty levels of it,
+	// is 2^40 files to walk and 41 directories to check.
+	dir := &reapi.Directory{Files: []reapi.FileNode{{Name: "f", Digest: inTree}}}
+	wide := &reapi.Tree{}
+	for i := 0; i < 40; i++ {
+		wide.Children = append(wide.Children, dir)
+		d := reapi.DigestOf(dir.Marshal())
+		dir = &reapi.Directory{Directories: []reapi.DirectoryNode{{Name: "a", Digest: d}, {Name: "b", Digest: d}}}
+	}
+	wide.Root = dir
+	tree = put(t, r.local, wide.Marshal())
+	if err := r.client.Upload(c, r.local, []reapi.Digest{tree}); err != nil {
+		t.Fatal(err)
+	}
+	key = reapi.DigestOf([]byte("a wide action"))
+	res = &reapi.ActionResult{OutputDirectories: []reapi.OutputDirectory{{Path: "d", Tree: tree}}}
+	if err := r.client.PutActionResult(c, key, res); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.client.ActionResult(c, key); got == nil || err != nil {
+		t.Errorf("a wide tree's result = %+v, %v", got, err)
+	}
 }
 
 func TestGetTree(t *testing.T) {

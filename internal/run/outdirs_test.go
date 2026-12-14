@@ -158,3 +158,54 @@ func TestJobDirsAndPrepare(t *testing.T) {
 		t.Errorf("%d sandboxes left behind", len(left))
 	}
 }
+
+// An input root's links are checked as they read, which a chain of
+// them gets past: each of these climbs a directory further than the
+// last looks to. Nothing is put under one, as nothing in a real tree
+// is, so no file, directory or output lands outside the root.
+func TestInputsUnderLinks(t *testing.T) {
+	s, err := cas.Open(filepath.Join(t.TempDir(), "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Put([]byte("in\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxes := t.TempDir()
+	l := &Local{Store: s, Sandboxes: boxes, NoSandbox: true}
+	links := []File{
+		{Path: "a/l1", Link: ".."},
+		{Path: "a/l2", Link: "l1/.."},
+		{Path: "a/l3", Link: "l2/.."},
+	}
+	cmd := func(wd string, outs ...string) *reapi.Command {
+		return &reapi.Command{
+			Arguments:        []string{"/bin/sh", "-c", "true"},
+			Env:              []reapi.EnvVar{{Name: "PATH", Value: SystemPath}},
+			WorkingDirectory: wd,
+			OutputPaths:      outs,
+		}
+	}
+	for name, j := range map[string]Job{
+		"a file":    {Cmd: cmd(""), Files: append([]File{{Path: "a/l3/evil", Digest: d}}, links...)},
+		"a link":    {Cmd: cmd(""), Files: append([]File{{Path: "a/l3/evil", Link: "x"}}, links...)},
+		"a dir":     {Cmd: cmd(""), Files: links, Dirs: []string{"a/l3/evil"}},
+		"the wd":    {Cmd: cmd("a/l3/evil"), Files: links},
+		"an output": {Cmd: cmd("a", "l3/evil/out"), Files: links},
+	} {
+		_, _, err := l.Run(context.Background(), j)
+		if err == nil || !strings.Contains(err.Error(), "under the symlink a/l3") {
+			t.Errorf("%s under a link: %v", name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(boxes, "evil")); err == nil {
+			t.Fatalf("%s under a link landed outside the input root", name)
+		}
+	}
+	// The links themselves are fine, and so is what's beside them.
+	j := Job{Cmd: cmd("a", "out"), Files: append([]File{{Path: "a/f", Digest: d}}, links...)}
+	j.Cmd.Arguments[2] = "test -L l3 && cat f > out"
+	if res, out, err := l.Run(context.Background(), j); err != nil || res.ExitCode != 0 || len(res.OutputFiles) != 1 {
+		t.Errorf("Run = %+v, %v (%s)", res, err, out)
+	}
+}

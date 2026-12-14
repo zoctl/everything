@@ -1,6 +1,11 @@
 package reapi
 
-import "time"
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+)
 
 // pair decodes a message of two strings, fields 1 and 2: a SymlinkNode
 // or an OutputSymlink.
@@ -197,34 +202,86 @@ func UnmarshalTree(b []byte) (*Tree, error) {
 	return t, nil
 }
 
-// Files calls f with every file in t, by its slash path from the root.
-// A directory t doesn't hold counts as empty.
-func (t *Tree) Files(f func(path string, n FileNode)) {
-	t.Walk(f, func(string, SymlinkNode) {})
+// MaxTreeFiles is how many files, symlinks and directories a tree may
+// come to.
+// Directories are named by digest, so one a few kilobytes long can
+// hold the same directory under many names, level upon level, and
+// walk out to more files than there's memory for.
+const MaxTreeFiles = 1 << 22
+
+// ValidName reports whether name can be an entry of a directory: one
+// path element, and not one that leads somewhere else.
+func ValidName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\x00") && !strings.ContainsRune(name, filepath.Separator)
+}
+
+// Dirs calls f with t's root and each of its children: every
+// directory once, under however many names the tree has it.
+func (t *Tree) Dirs(f func(d *Directory)) {
+	if t.Root != nil {
+		f(t.Root)
+	}
+	for _, c := range t.Children {
+		if c != nil {
+			f(c)
+		}
+	}
 }
 
 // Walk calls file with every file in t and link with every symlink, by
 // their slash paths from the root. A directory t doesn't hold counts as
-// empty.
-func (t *Tree) Walk(file func(path string, n FileNode), link func(path string, n SymlinkNode)) {
+// empty. A tree that couldn't be laid out as it reads is an error: an
+// entry whose name isn't one, a name twice in a directory, or more
+// files than MaxTreeFiles.
+func (t *Tree) Walk(file func(path string, n FileNode), link func(path string, n SymlinkNode)) error {
 	byDigest := map[Digest]*Directory{}
 	for _, c := range t.Children {
 		byDigest[DigestOf(c.Marshal())] = c
 	}
-	var walk func(prefix string, d *Directory, depth int)
-	walk = func(prefix string, d *Directory, depth int) {
-		if d == nil || depth > 1000 {
-			return
+	count := 0
+	var walk func(prefix string, d *Directory, depth int) error
+	walk = func(prefix string, d *Directory, depth int) error {
+		if d == nil {
+			return nil
+		}
+		if depth > 1000 {
+			return fmt.Errorf("the tree is more than 1000 directories deep at %s", prefix)
+		}
+		if count += len(d.Files) + len(d.Symlinks) + len(d.Directories); count > MaxTreeFiles {
+			return fmt.Errorf("the tree has more than %d files", MaxTreeFiles)
+		}
+		names := make(map[string]bool, len(d.Files)+len(d.Symlinks)+len(d.Directories))
+		name := func(s string) error {
+			switch {
+			case !ValidName(s):
+				return fmt.Errorf("the tree has an entry named %q in %q", s, prefix)
+			case names[s]:
+				return fmt.Errorf("the tree has %s%s twice", prefix, s)
+			}
+			names[s] = true
+			return nil
 		}
 		for _, n := range d.Files {
+			if err := name(n.Name); err != nil {
+				return err
+			}
 			file(prefix+n.Name, n)
 		}
 		for _, n := range d.Symlinks {
+			if err := name(n.Name); err != nil {
+				return err
+			}
 			link(prefix+n.Name, n)
 		}
 		for _, sub := range d.Directories {
-			walk(prefix+sub.Name+"/", byDigest[sub.Digest], depth+1)
+			if err := name(sub.Name); err != nil {
+				return err
+			}
+			if err := walk(prefix+sub.Name+"/", byDigest[sub.Digest], depth+1); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	walk("", t.Root, 0)
+	return walk("", t.Root, 0)
 }

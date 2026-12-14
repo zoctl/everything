@@ -545,7 +545,7 @@ func TestGoProxy(t *testing.T) {
 		tc := fmt.Sprint("go-bad", i)
 		leave("inst", tc, tree(name, at), run.ModulesPath)
 		dir, _, err := w.goProxy("inst", tc)(ctx, mod, sum)
-		if err == nil || dir != "" || !strings.Contains(err.Error(), "they have a file named") {
+		if err == nil || dir != "" || !strings.Contains(err.Error(), " named ") {
 			t.Errorf("a directory named %q: %q, %v", name, dir, err)
 		}
 	}

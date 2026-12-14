@@ -120,3 +120,47 @@ func TestSymlinkTree(t *testing.T) {
 		}
 	}
 }
+
+// An out reached through a link the action made isn't read: the file
+// is one the sandbox kept from the action, and reading it here would
+// hand it over, on a worker to whoever sent the action.
+func TestOutThroughLink(t *testing.T) {
+	noSandboxFor(t)
+	dir := t.TempDir()
+	write(t, dir, map[string]string{
+		"ws/everything.hcl": "",
+		"host/secret":       "not the action's\n",
+		"host/tree/secret":  "nor this\n",
+		"ws/lib/BUILD.hcl": `genrule "leak" {
+  outs = ["d/secret"]
+  cmd  = "rmdir d && ln -s ` + filepath.ToSlash(filepath.Join(dir, "host")) + ` d"
+}
+
+genrule "leak_dir" {
+  out_dirs = ["e/tree"]
+  cmd      = "rmdir e && ln -s ` + filepath.ToSlash(filepath.Join(dir, "host")) + ` e"
+}
+
+genrule "inside" {
+  outs = ["l/o"]
+  cmd  = "rmdir l && mkdir real && ln -s real l && echo fine > l/o"
+}
+`,
+	})
+	r := build1(t, dir, false, true, "//lib:leak", "//lib:leak_dir", "//lib:inside")
+	want(t, r, map[string]Status{"//lib:leak": Failed, "//lib:leak_dir": Failed, "//lib:inside": Ran})
+	for _, name := range []string{"//lib:leak", "//lib:leak_dir"} {
+		if ev := r.events[name]; ev.Err == nil || !strings.Contains(ev.Err.Error(), "out of the input root") {
+			t.Errorf("%s: %v", name, ev.Err)
+		}
+	}
+	out := filepath.Join(dir, "ws", ".everything", "out", "lib")
+	for _, name := range []string{"d/secret", "e/tree/secret"} {
+		if b, err := os.ReadFile(filepath.Join(out, filepath.FromSlash(name))); err == nil {
+			t.Errorf("%s came out of the build: %q", name, b)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(out, "l", "o")); err != nil || string(b) != "fine\n" {
+		t.Errorf("l/o = %q, %v", b, err)
+	}
+}

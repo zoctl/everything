@@ -304,7 +304,15 @@ What it takes that a build here never sends:
   reports the ones it finds as `output_symlinks` and in a directory's
   `Tree`; one to an absolute path or out of the root fails the action.
   An out that's a symlink is a link in the actions using it and in
-  `.everything/out`.
+  `.everything/out`. Nothing goes under a link: an input, a working
+  directory or an output below one of the root's symlinks fails the
+  action, and so does an output the command left under a link of its
+  own that leads out of the root.
+- Trees of 4,194,304 entries at most, with names that are one path
+  element each and no name twice in a directory: an output directory
+  no more than 1000 directories deep, an input root 200. A tree from a
+  cache that's anything else is refused before a file of it is
+  written.
 
 Against another server, `-remote-cache` needs nothing beyond the API.
 `-remote-exec` needs workers that understand how an action names its

@@ -383,6 +383,7 @@ func (w *Worker) inputs(ctx context.Context, root reapi.Digest) ([]run.File, []s
 	var empty []string
 	var blobs []reapi.Digest
 	needEmpty := false
+	entries := 0
 	level := []item{{d: root}}
 	for depth := 0; len(level) > 0; depth++ {
 		if depth > maxDepth {
@@ -432,6 +433,11 @@ func (w *Worker) inputs(ctx context.Context, root reapi.Digest) ([]run.File, []s
 				blobs = append(blobs, f.Digest)
 				needEmpty = needEmpty || f.Digest.Size == 0
 			}
+			// The same directory under many names, level upon level, is
+			// a small root that's more files than there's room for.
+			if entries += len(dir.Files) + len(dir.Symlinks) + len(dir.Directories); entries > reapi.MaxTreeFiles {
+				return nil, nil, failf(rpc.InvalidArgument, "the input root has more than %d files", reapi.MaxTreeFiles)
+			}
 			for _, sub := range dir.Directories {
 				if !validName(sub.Name) {
 					return nil, nil, failf(rpc.InvalidArgument, "the input root has a directory named %q", sub.Name)
@@ -453,7 +459,7 @@ func (w *Worker) inputs(ctx context.Context, root reapi.Digest) ([]run.File, []s
 }
 
 func validName(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00")
+	return reapi.ValidName(name) && !strings.Contains(name, "\\")
 }
 
 // goProxy returns where go finds the modules of a go.mod without the

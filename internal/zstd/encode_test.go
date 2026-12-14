@@ -173,3 +173,38 @@ func BenchmarkWriter(b *testing.B) {
 		w.Close()
 	}
 }
+
+// FuzzWriter checks that whatever goes in comes back out of the
+// Reader, in one piece and in small ones, repeated so matches reach
+// back across blocks.
+func FuzzWriter(f *testing.F) {
+	f.Add([]byte(nil), uint8(0), uint16(0))
+	f.Add([]byte("a"), uint8(1), uint16(1))
+	f.Add([]byte("abcabcabcabcabcabcabd"), uint8(200), uint16(7))
+	f.Add(bytes.Repeat([]byte{0}, 5000), uint8(60), uint16(4097))
+	f.Fuzz(func(t *testing.T, data []byte, repeat uint8, piece uint16) {
+		in := bytes.Repeat(data, int(repeat)+1)
+		if len(in) > 3<<20 {
+			in = in[:3<<20]
+		}
+		var z bytes.Buffer
+		w := NewWriter(&z)
+		for rest := in; len(rest) > 0; {
+			n := len(rest)
+			if piece > 0 {
+				n = min(n, int(piece))
+			}
+			if _, err := w.Write(rest[:n]); err != nil {
+				t.Fatal(err)
+			}
+			rest = rest[n:]
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(NewReader(&z))
+		if err != nil || !bytes.Equal(got, in) {
+			t.Fatalf("%d bytes came back as %d: %v", len(in), len(got), err)
+		}
+	})
+}

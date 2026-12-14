@@ -485,10 +485,20 @@ func (s *Server) complete(res *reapi.ActionResult) bool {
 		if err != nil {
 			return false
 		}
+		// Each directory once, not the tree walked out: one that has
+		// the same few directories under many names is as long as the
+		// names multiplied, and it's anyone's who may write here.
 		ok = true
-		tree.Files(func(_ string, f reapi.FileNode) {
-			if check(f.Digest) != nil || !s.has(f.Digest) {
-				ok = false
+		seen := map[reapi.Digest]bool{}
+		tree.Dirs(func(dir *reapi.Directory) {
+			for _, f := range dir.Files {
+				if seen[f.Digest] {
+					continue
+				}
+				seen[f.Digest] = true
+				if check(f.Digest) != nil || !s.has(f.Digest) {
+					ok = false
+				}
 			}
 		})
 		if !ok {

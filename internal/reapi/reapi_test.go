@@ -126,7 +126,7 @@ func TestTree(t *testing.T) {
 		t.Fatalf("tree = %+v, %v", got, err)
 	}
 	files := map[string]bool{}
-	got.Files(func(p string, n FileNode) { files[p] = n.Executable })
+	got.Walk(func(p string, n FileNode) { files[p] = n.Executable }, func(string, SymlinkNode) {})
 	if want := map[string]bool{"x": false, "sub/deep/y": true}; !reflect.DeepEqual(files, want) {
 		t.Errorf("files = %v, want %v", files, want)
 	}
@@ -139,5 +139,45 @@ func TestTree(t *testing.T) {
 	back, err := UnmarshalActionResult(r.Marshal())
 	if err != nil || !reflect.DeepEqual(back, r) {
 		t.Errorf("result = %+v, %v", back, err)
+	}
+}
+
+// A tree is laid out on disk from its names, by whoever a cache or a
+// worker hands it to: Walk refuses the ones that wouldn't stay where
+// they're put, and the one that's small and walks out without end.
+func TestTreeRefused(t *testing.T) {
+	x := DigestOf([]byte("x"))
+	for name, root := range map[string]*Directory{
+		"dots":       {Files: []FileNode{{Name: "..", Digest: x}}},
+		"a path":     {Files: []FileNode{{Name: "../../x", Digest: x}}},
+		"no name":    {Symlinks: []SymlinkNode{{Name: "", Target: "x"}}},
+		"a dir path": {Directories: []DirectoryNode{{Name: "a/b", Digest: x}}},
+		"twice":      {Files: []FileNode{{Name: "a", Digest: x}}, Symlinks: []SymlinkNode{{Name: "a", Target: "x"}}},
+		"link, dir":  {Symlinks: []SymlinkNode{{Name: "a", Target: ".."}}, Directories: []DirectoryNode{{Name: "a", Digest: x}}},
+	} {
+		tree := &Tree{Root: root}
+		if err := tree.Walk(func(string, FileNode) {}, func(string, SymlinkNode) {}); err == nil {
+			t.Errorf("%s: walked", name)
+		}
+	}
+	// Forty levels of the same directory under two names: 2^40 files
+	// in a few kilobytes.
+	dir := &Directory{Files: []FileNode{{Name: "f", Digest: x}}}
+	tree := &Tree{}
+	for i := 0; i < 40; i++ {
+		tree.Children = append(tree.Children, dir)
+		d := DigestOf(dir.Marshal())
+		dir = &Directory{Directories: []DirectoryNode{{Name: "a", Digest: d}, {Name: "b", Digest: d}}}
+	}
+	tree.Root = dir
+	n := 0
+	err := tree.Walk(func(string, FileNode) { n++ }, func(string, SymlinkNode) {})
+	if err == nil || n > MaxTreeFiles {
+		t.Errorf("walked %d files: %v", n, err)
+	}
+	dirs := 0
+	tree.Dirs(func(*Directory) { dirs++ })
+	if dirs != 41 {
+		t.Errorf("Dirs called %d times, want 41", dirs)
 	}
 }
