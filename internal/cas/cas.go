@@ -155,8 +155,8 @@ func (s *Store) place(tmp, dst string) error {
 }
 
 // Link puts the blob d at dst, which mustn't exist yet, read-only and
-// executable or not: a hard link into the store when it can be, a copy
-// otherwise.
+// executable or not: a hard link into the store when it can be, on
+// macOS a clone, and a copy otherwise.
 func (s *Store) Link(d reapi.Digest, dst string, executable bool) error {
 	src := s.path("cas", d)
 	mode := os.FileMode(0o444)
@@ -172,7 +172,7 @@ func (s *Store) Link(d reapi.Digest, dst string, executable bool) error {
 			}
 		}
 	}
-	if err := os.Link(src, dst); err == nil {
+	if err := link(src, dst); err == nil {
 		return nil
 	}
 	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)

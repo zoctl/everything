@@ -52,7 +52,8 @@ means the toolchains an upgrade left behind go after a month.
 `everything gc` trims it now: `-size` and `-age` for other limits
 (`-size 0` leaves only the last hour's), `-n` to print what would go,
 `-v` to print what went. Outs hard-linked into a workspace's
-`.everything/out` keep their blob's space until `clean` removes them.
+`.everything/out`, on macOS cloned, keep their blob's space until
+`clean` removes them.
 The module cache goes whole, since what was downloaded for a `go.sum`
 is all there or not at all.
 
