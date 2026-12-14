@@ -215,6 +215,7 @@ func (f *Fetcher) sh(ctx context.Context, box, cmd, dir string, env, readable, w
 	w := &output{}
 	c.Stdout, c.Stderr = stdoutOf{w}, w
 	err := c.Run()
+	sandbox.Stop(c) // what it left running, before what it made is used
 	if ctx.Err() != nil {
 		return nil, w.all.Bytes(), ctx.Err()
 	}

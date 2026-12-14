@@ -307,7 +307,8 @@ What it takes that a build here never sends:
   `.everything/out`. Nothing goes under a link: an input, a working
   directory or an output below one of the root's symlinks fails the
   action, and so does an output the command left under a link of its
-  own that leads out of the root.
+  own that leads out of the root. What a command left running is
+  killed when it exits, before its outputs are read.
 - Trees of 4,194,304 entries at most, with names that are one path
   element each and no name twice in a directory: an output directory
   no more than 1000 directories deep, an input root 200. A tree from a

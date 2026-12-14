@@ -245,6 +245,9 @@ func (l *Local) Run(ctx context.Context, j Job) (*reapi.ActionResult, []byte, er
 	c.Stdout = multi{&stdout, all}
 	c.Stderr = multi{&stderr, all}
 	err = c.Run()
+	// What it started and left behind goes with it, before the outputs
+	// are read: nothing is there to change them under the reading.
+	sandbox.Stop(c)
 	res := &reapi.ActionResult{}
 	var exit *exec.ExitError
 	switch {

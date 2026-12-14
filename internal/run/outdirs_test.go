@@ -5,8 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/zoctl/everything/internal/cas"
 	"github.com/zoctl/everything/internal/reapi"
@@ -208,4 +212,41 @@ func TestInputsUnderLinks(t *testing.T) {
 	if res, out, err := l.Run(context.Background(), j); err != nil || res.ExitCode != 0 || len(res.OutputFiles) != 1 {
 		t.Errorf("Run = %+v, %v (%s)", res, err, out)
 	}
+}
+
+// What an action left running is stopped when its command exits,
+// before its outputs are read: it's not there to change them, nor on
+// the machine afterwards.
+func TestLeftRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no process groups")
+	}
+	s, err := cas.Open(filepath.Join(t.TempDir(), "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &Local{Store: s, Sandboxes: t.TempDir(), NoSandbox: true}
+	j := Job{Cmd: &reapi.Command{
+		Arguments:   []string{"/bin/sh", "-c", "(sleep 60 >/dev/null 2>&1 & echo $! > pid); sleep 0.1"},
+		Env:         []reapi.EnvVar{{Name: "PATH", Value: SystemPath}},
+		OutputPaths: []string{"pid"},
+	}}
+	res, out, err := l.Run(context.Background(), j)
+	if err != nil || res.ExitCode != 0 || len(res.OutputFiles) != 1 {
+		t.Fatalf("Run = %+v, %v (%s)", res, err, out)
+	}
+	b, _ := s.Read(res.OutputFiles[0].Digest)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := os.FindProcess(pid)
+	for i := 0; i < 50; i++ {
+		if err = p.Signal(syscall.Signal(0)); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	p.Kill()
+	t.Errorf("process %d was still running a second after its action ended", pid)
 }

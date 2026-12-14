@@ -13,3 +13,6 @@ import (
 func group(c *exec.Cmd) {
 	c.WaitDelay = 5 * time.Second
 }
+
+// Stop has no process group to kill here.
+func Stop(c *exec.Cmd) {}
