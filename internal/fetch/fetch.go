@@ -689,20 +689,79 @@ func unpack(f *os.File, dir string) error {
 	}
 }
 
-// within returns name's place under dir, or an error when it'd be
-// outside it.
-func within(dir, name string) (string, error) {
+// within returns name as a path under the archive's top, "." for the
+// top itself, or an error when it'd be outside it.
+func within(name string) (string, error) {
 	clean := path.Clean(strings.TrimPrefix(name, "./"))
-	if clean == "." {
-		return dir, nil
-	}
 	if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("%q is outside the archive", name)
 	}
-	return filepath.Join(dir, filepath.FromSlash(clean)), nil
+	return filepath.FromSlash(clean), nil
+}
+
+// An unpacker writes an archive's entries under one directory and
+// nowhere else. Names are checked as they read, and os.Root holds what
+// reading can't see: a link that leads out through another link, and
+// the file, directory or hard link an archive then names through it.
+type unpacker struct {
+	root *os.Root
+	made map[string]bool // directories that are there
+}
+
+func newUnpacker(dir string) (*unpacker, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &unpacker{root: root, made: map[string]bool{".": true}}, nil
+}
+
+func (u *unpacker) mkdir(name string) error {
+	if u.made[name] {
+		return nil
+	}
+	if err := u.root.MkdirAll(name, 0o755); err != nil {
+		return err
+	}
+	u.made[name] = true
+	return nil
+}
+
+func (u *unpacker) file(name string, r io.Reader, mode fs.FileMode) error {
+	if err := u.mkdir(filepath.Dir(name)); err != nil {
+		return err
+	}
+	out, err := u.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644|mode.Perm()&0o111)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, r); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// symlink makes a link whose target reads as inside the archive.
+func (u *unpacker) symlink(name, target string) error {
+	if filepath.IsAbs(target) || path.IsAbs(target) {
+		return fmt.Errorf("%s links outside the archive, to %s", name, target)
+	}
+	if to := filepath.Join(filepath.Dir(name), filepath.FromSlash(target)); to == ".." || strings.HasPrefix(to, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s links outside the archive, to %s", name, target)
+	}
+	if err := u.mkdir(filepath.Dir(name)); err != nil {
+		return err
+	}
+	return u.root.Symlink(target, name)
 }
 
 func untar(r io.Reader, dir string) error {
+	u, err := newUnpacker(dir)
+	if err != nil {
+		return err
+	}
+	defer u.root.Close()
 	tr := tar.NewReader(r)
 	for {
 		h, err := tr.Next()
@@ -712,21 +771,23 @@ func untar(r io.Reader, dir string) error {
 		if err != nil {
 			return err
 		}
-		dst, err := within(dir, h.Name)
+		dst, err := within(h.Name)
 		if err != nil {
 			return err
 		}
 		switch h.Typeflag {
 		case tar.TypeDir:
-			err = os.MkdirAll(dst, 0o755)
+			err = u.mkdir(dst)
 		case tar.TypeReg:
-			err = writeFile(dst, tr, h.FileInfo().Mode())
+			err = u.file(dst, tr, h.FileInfo().Mode())
 		case tar.TypeSymlink:
-			err = symlink(dir, dst, h.Linkname)
+			err = u.symlink(dst, h.Linkname)
 		case tar.TypeLink:
 			var src string
-			if src, err = within(dir, h.Linkname); err == nil {
-				err = os.Link(src, dst)
+			if src, err = within(h.Linkname); err == nil {
+				if err = u.mkdir(filepath.Dir(dst)); err == nil {
+					err = u.root.Link(src, dst)
+				}
 			}
 		default:
 			// Devices, FIFOs and the like have no place in a toolchain.
@@ -742,29 +803,34 @@ func unzip(r io.ReaderAt, size int64, dir string) error {
 	if err != nil {
 		return err
 	}
+	u, err := newUnpacker(dir)
+	if err != nil {
+		return err
+	}
+	defer u.root.Close()
 	for _, zf := range zr.File {
-		dst, err := within(dir, zf.Name)
+		dst, err := within(zf.Name)
 		if err != nil {
 			return err
 		}
 		mode := zf.Mode()
 		switch {
 		case mode.IsDir():
-			err = os.MkdirAll(dst, 0o755)
+			err = u.mkdir(dst)
 		case mode&fs.ModeSymlink != 0:
 			var rc io.ReadCloser
 			if rc, err = zf.Open(); err == nil {
 				var target []byte
-				target, err = io.ReadAll(rc)
+				target, err = io.ReadAll(io.LimitReader(rc, maxLink))
 				rc.Close()
 				if err == nil {
-					err = symlink(dir, dst, string(target))
+					err = u.symlink(dst, string(target))
 				}
 			}
 		default:
 			var rc io.ReadCloser
 			if rc, err = zf.Open(); err == nil {
-				err = writeFile(dst, rc, mode)
+				err = u.file(dst, rc, mode)
 				rc.Close()
 			}
 		}
@@ -775,35 +841,8 @@ func unzip(r io.ReaderAt, size int64, dir string) error {
 	return nil
 }
 
-func writeFile(dst string, r io.Reader, mode fs.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644|mode.Perm()&0o111)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, r); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
-}
-
-// symlink makes a link that stays inside dir.
-func symlink(dir, dst, target string) error {
-	if filepath.IsAbs(target) {
-		return fmt.Errorf("%s links outside the archive, to %s", dst, target)
-	}
-	resolved := filepath.Join(filepath.Dir(dst), filepath.FromSlash(target))
-	if r, err := filepath.Rel(dir, resolved); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%s links outside the archive, to %s", dst, target)
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	return os.Symlink(target, dst)
-}
+// maxLink is more than a symlink's target can be anywhere.
+const maxLink = 1 << 16
 
 // readOnly takes write permission off everything under dir, but dir
 // itself: renaming a directory takes writing its "..".

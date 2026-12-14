@@ -104,3 +104,56 @@ func TestUnpackFormats(t *testing.T) {
 		t.Errorf("zstd: %v", err)
 	}
 }
+
+// A link whose target reads as inside the archive can still lead out of
+// it through another link: x/y/b is the archive's top, so b/../../out
+// is two directories above it. Nothing is written through either.
+func TestUnpackThroughLinks(t *testing.T) {
+	top := t.TempDir()
+	dir := filepath.Join(top, "tmp", "toolchain")
+	out := filepath.Join(top, "out")
+	for _, d := range []string{dir, out} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := unpack(tarOf(t,
+		tar.Header{Name: "x/y/b", Linkname: "../..", Typeflag: tar.TypeSymlink},
+		tar.Header{Name: "x/y/link", Linkname: "b/../../out", Typeflag: tar.TypeSymlink},
+		tar.Header{Name: "x/y/link/evil", Mode: 0o644, Typeflag: tar.TypeReg},
+	), dir)
+	if err == nil {
+		t.Errorf("unpacked a file through a link out of the archive")
+	}
+	if items, _ := os.ReadDir(out); len(items) > 0 {
+		t.Errorf("the archive wrote %s outside itself", items[0].Name())
+	}
+	// A hard link to a file outside, by the same road.
+	if err := os.WriteFile(filepath.Join(out, "secret"), []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir2 := filepath.Join(top, "tmp", "toolchain2")
+	os.MkdirAll(dir2, 0o755)
+	err = unpack(tarOf(t,
+		tar.Header{Name: "x/y/b", Linkname: "../..", Typeflag: tar.TypeSymlink},
+		tar.Header{Name: "x/y/link", Linkname: "b/../../out", Typeflag: tar.TypeSymlink},
+		tar.Header{Name: "got", Linkname: "x/y/link/secret", Typeflag: tar.TypeLink},
+	), dir2)
+	if _, serr := os.Lstat(filepath.Join(dir2, "got")); err == nil || serr == nil {
+		t.Errorf("hard-linked a file outside the archive into it: %v", err)
+	}
+	// Links that stay inside still work, files through them too.
+	dir3 := filepath.Join(top, "tmp", "toolchain3")
+	os.MkdirAll(dir3, 0o755)
+	err = unpack(tarOf(t,
+		tar.Header{Name: "real/", Mode: 0o755, Typeflag: tar.TypeDir},
+		tar.Header{Name: "alias", Linkname: "real", Typeflag: tar.TypeSymlink},
+		tar.Header{Name: "alias/file", Mode: 0o644, Typeflag: tar.TypeReg},
+	), dir3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir3, "real", "file")); err != nil {
+		t.Error(err)
+	}
+}
