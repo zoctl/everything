@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <title>everything</title>
+  <style>@media (prefers-color-scheme: dark) { g { fill: #f6f4ef; } }</style>
+  <g fill="#17181c">
+    <path id="face" transform="translate(56 62.31) matrix(.866 .5 0 1 0 0)"
+          d="M0 0h-48v48H0V38h-36v-9H0V19h-36v-9H0Z"/>
+    <use href="#face" transform="rotate(120 60 60)"/>
+    <use href="#face" transform="rotate(240 60 60)"/>
+  </g>
+</svg>

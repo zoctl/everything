@@ -1,3 +1,5 @@
+<img src="docs/icon.svg" width="80" alt="">
+
 # everything
 
 A monorepo build tool in the spirit of Bazel, with the parts most repos
